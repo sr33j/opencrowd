@@ -100,9 +100,9 @@ function toolDescription(name: ToolName): string {
     case "save_file":
       return "Save content as a session artifact.";
     case "read_file":
-      return "Read a session artifact. A folder path (or \"\" for all of artifacts/) lists its files instead; scope=\"all\" also lists every other chat's files. Each chat with the owner has its own artifacts/ directory, but the owner's Files view shows every chat's files together: list with scope=\"all\" before you say a file the owner mentions does not exist.";
+      return "Read a session artifact. A folder path (or \"\" for all of artifacts/) lists its files instead; scope=\"all\" also lists every other chat's files. Each chat with the owner has its own artifacts/ directory, but the owner's Workspace shows every chat's files: list with scope=\"all\" before you say a file the owner mentions does not exist.";
     case "list_files":
-      return "List this chat's artifacts. Each chat with the owner has its own artifacts/ directory, but the owner's Files view shows every chat's files together: set scope=\"all\" to also list files from your other chats before you say a file the owner mentions does not exist.";
+      return "List this chat's artifacts. Each chat with the owner has its own artifacts/ directory, but the owner's Workspace shows every chat's files: set scope=\"all\" to also list files from your other chats before you say a file the owner mentions does not exist.";
     case "run_shell":
       return "Run a gated local shell command only when shell access is enabled for the session.";
     case "spawn_subagent":

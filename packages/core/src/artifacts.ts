@@ -55,7 +55,7 @@ const OTHER_CHAT_FILE_LIMIT = 300;
 
 /**
  * Every chat of an agent is its own session, with its own artifacts/
- * directory, but the owner's Files view lists all of them together. A
+ * directory, but the owner's Workspace shows all of them. A
  * file made in one chat is invisible to `list_files` in the next unless
  * the agent asks for the others, which is how an agent holding three PDFs
  * told its owner it had none (agent 2aeb8505, 2026-11-04).
