@@ -27,7 +27,7 @@ export async function executeTool(name: ToolName, args: Record<string, unknown>,
           other_chats: other.chats,
           ...(other.truncated ? { truncated: true } : {}),
           note: other.chats.length
-            ? "Files from other chats are already the owner's and already in their Files view. Read one with run_shell at <shell_dir>/<file> (run_shell starts in this chat's session directory). To attach or upload one from this chat, copy it into artifacts/ first; never re-buy or regenerate a file you already hold."
+            ? "Files from other chats are already the owner's and already in their Workspace. Read one with run_shell at <shell_dir>/<file> (run_shell starts in this chat's session directory). To attach or upload one from this chat, copy it into artifacts/ first; never re-buy or regenerate a file you already hold."
             : "No other chat of this agent has files."
         });
     }

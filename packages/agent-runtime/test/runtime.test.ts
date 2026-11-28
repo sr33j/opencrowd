@@ -1086,9 +1086,10 @@ describe("agent loop transcript", () => {
     // ask the owner for a personal token they must go and create.
     expect(systemPrompt).toContain("Buy the capability before asking for the owner's credentials");
     expect(systemPrompt).toContain("Ask for a secret only when the work genuinely needs the owner's own account or identity");
-    // Only artifacts/ reaches the owner, named at the path they see it at.
-    expect(systemPrompt).toContain("only the artifacts/ directory of this session reaches the owner");
-    expect(systemPrompt).toContain("artifacts/generated/report.pdf is generated/report.pdf to them");
+    // What it delivers goes in artifacts/, and every file is named by its real path, which the owner's Workspace opens.
+    expect(systemPrompt).toContain("what you deliver goes in the artifacts/ directory");
+    expect(systemPrompt).toContain("name each by its real path from the session directory");
+    expect(systemPrompt).toContain("artifacts/emails/");
     expect(systemPrompt).toContain("Never invent a download URL, a sandbox: link, a /mnt/data path");
     // Files arriving the other way: the owner's uploads are readable, already
     // theirs, and must not be handed back as the agent's own output.
