@@ -1,4 +1,4 @@
-import { FinancialStateSchema, parseNetworkBalances, type FinancialState, ContextWindowExceeded, isContextWindowError, isRequestTooLargeError, upstreamRefusalSummary, MODEL_SELLER_REQUEST_MAX_BYTES, MODEL_BRIDGE_TIMEOUT_MS, HOSTED_TOOL_BRIDGE_TIMEOUT_MS, HOSTED_CONTROL_TOOL_TIMEOUT_MS, SERVICE_RESPONSE_MAX_BYTES } from "@opencrowd/protocol";
+import { MAX_REASONING_CHARS, FinancialStateSchema, parseNetworkBalances, type FinancialState, ContextWindowExceeded, isContextWindowError, isRequestTooLargeError, upstreamRefusalSummary, MODEL_SELLER_REQUEST_MAX_BYTES, MODEL_BRIDGE_TIMEOUT_MS, HOSTED_TOOL_BRIDGE_TIMEOUT_MS, HOSTED_CONTROL_TOOL_TIMEOUT_MS, SERVICE_RESPONSE_MAX_BYTES } from "@opencrowd/protocol";
 import { request } from "node:http";
 import { isAbsolute } from "node:path";
 import { OPEN_CROWD_TOOLS, RunBudgetReached, hostOffers, readArtifact, type ToolResult } from "@opencrowd/core";
@@ -60,6 +60,8 @@ export function createHostedProvider(options: { socketPath: string; runId: strin
             if (!raw.trim()) return;
             const event = JSON.parse(raw);
             if (event?.type === "delta" && typeof event.text === "string") { try { context!.onTextDelta!(event.text); } catch { /* a viewer's fault never ends a paid call */ } }
+            // The model's reasoning, where its provider returns it readable, before its reply.
+            else if (event?.type === "reasoning" && typeof event.text === "string") { try { context?.onReasoningDelta?.(event.text); } catch { /* as above */ } }
             else if (event?.type === "final") { const { type: _type, ...rest } = event; final = rest; }
           };
           res.on("data", (chunk: Buffer) => {
@@ -128,7 +130,11 @@ export function createHostedProvider(options: { socketPath: string; runId: strin
       const fallback = result.fallback && typeof result.fallback === "object" && typeof result.fallback.from === "string" && typeof result.fallback.to === "string"
         ? { from: String(result.fallback.from), to: String(result.fallback.to), ...(typeof result.fallback.reason === "string" ? { reason: result.fallback.reason.slice(0, 300) } : {}) }
         : undefined;
-      return (fallback ? { ...result.response, fallback } : result.response) as LlmResponse;
+      // The reasoning whole, for an answer that came in one body; bounded like the gateway bounds it.
+      const reasoning = typeof result.response.reasoning === "string" && result.response.reasoning.trim()
+        ? result.response.reasoning.slice(0, MAX_REASONING_CHARS) : undefined;
+      const { reasoning: _reasoning, ...response } = result.response;
+      return { ...response, ...(fallback ? { fallback } : {}), ...(reasoning ? { reasoning } : {}) } as LlmResponse;
     }
   };
 }

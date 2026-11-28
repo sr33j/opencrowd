@@ -117,6 +117,8 @@ export interface LlmResponse {
   finishReason?: string;
   /** Hosted: the model asked for could not serve this call, so another answered it (SRI-166). */
   fallback?: ModelFallback;
+  /** Hosted: the model's reasoning for this call, where its provider returned it readable. */
+  reasoning?: string;
 }
 /** A model call answered by another model because the one asked for was unavailable, before any payment. */
 export interface ModelFallback { from: string; to: string; reason?: string }
@@ -126,6 +128,8 @@ export interface LlmProvider {
     signal?: AbortSignal; operationId?: string;
     /** The reply's text as it arrives, for a host that shows it live. Never set for a housekeeping turn. */
     onTextDelta?: (delta: string) => void;
+    /** The model's readable reasoning as it arrives, for a host that shows it. */
+    onReasoningDelta?: (delta: string) => void;
   }): Promise<LlmResponse>;
 }
 

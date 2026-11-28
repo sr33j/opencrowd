@@ -1,5 +1,5 @@
 import { checkAction, newPolicyState } from "./action-policy.js";
-import { capStrings, captureDetail, DeadlineExceeded, InputTrail, MAX_EXTERNAL_STRING_CHARS, scrubText, stripReasoning, withDeadline } from "@opencrowd/protocol";
+import { capStrings, captureDetail, DeadlineExceeded, InputTrail, MAX_EXTERNAL_STRING_CHARS, MAX_REASONING_CHARS, scrubText, stripReasoning, withDeadline } from "@opencrowd/protocol";
 import { beginQuery, SpendingDeclined } from "@opencrowd/core";
 import { readFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -447,14 +447,36 @@ export class MachineWorker {
           const callId = randomUUID(), started = Date.now(), turn = run.checkpoint?.turn ?? 0;
           await this.emit("model.started", { callId, model: run.start.payload.modelPolicy.model ?? "demo", turn,
             details: captureDetail(this.inputs.record({ sessionId: session.sessionId, runId, callId }, messages)) }, runId, run.commandId);
+          // The model's reasoning for this call, where its provider returns it
+          // readable, shown with the steps it led to: as it arrives, a few
+          // words at a time, or whole when the answer came in one body. Only
+          // for a call whose reply the owner sees, never for housekeeping.
+          const thought = { buffer: "", size: 0, sent: false, timer: undefined as ReturnType<typeof setTimeout> | undefined };
+          const flushThought = async () => {
+            clearTimeout(thought.timer); thought.timer = undefined;
+            if (!thought.buffer) return;
+            const delta = thought.buffer;
+            thought.buffer = ""; thought.sent = true;
+            await this.emit("assistant.reasoning", { reasoningId: callId, delta, turn }, runId, run.commandId);
+          };
+          const shown = typeof context?.onTextDelta === "function";
+          const onReasoningDelta = (delta: string) => {
+            if (!delta || thought.size >= MAX_REASONING_CHARS) return;
+            delta = delta.slice(0, MAX_REASONING_CHARS - thought.size);
+            thought.size += delta.length; thought.buffer += delta;
+            thought.timer ??= setTimeout(() => void flushThought().catch(() => undefined), DELTA_FLUSH_MS);
+          };
           try {
-            const result = await baseProvider.complete(messages, context);
+            const result = await baseProvider.complete(messages, shown ? { ...context, onReasoningDelta } : context);
+            if (shown && !thought.sent && !thought.buffer && result.reasoning) onReasoningDelta(result.reasoning);
+            await flushThought();
             await flushDeltas();
             await this.emit("model.finished", { callId, model: run.start.payload.modelPolicy.model ?? "demo", turn, status: "ok",
               durationMs: Date.now() - started, usage: result.usage,
               details: captureDetail({ output: result }) }, runId, run.commandId);
             return result;
           } catch (error) {
+            await flushThought().catch(() => undefined);
             await this.emit("model.finished", { callId, model: run.start.payload.modelPolicy.model ?? "demo", turn,
               status: error instanceof RuntimePause ? "blocked" : signal.aborted ? "cancelled" : "error",
               durationMs: Date.now() - started, error: scrubText(error instanceof Error ? error.message : String(error)),

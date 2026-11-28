@@ -153,3 +153,26 @@ it('takes a plain JSON answer from a bridge that does not stream', async () => {
     expect(seen).toEqual([]);
   } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(home, { recursive: true, force: true }); }
 });
+
+it('passes on the reasoning the bridge streams, and keeps the reasoning of a one-body answer (w133)', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'oc-stream-')), socketPath = join(home, 'bridge.sock');
+  let streamed = true;
+  const server = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    if (!streamed) { res.end(JSON.stringify({ status: 'complete', response: { content: 'hi', toolCalls: [], reasoning: 'Greeting back.' } })); return; }
+    res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+    res.write('{"type":"reasoning","text":"**Checking prices**"}\n{"type":"delta","text":"Bitcoin"}\n');
+    res.end(JSON.stringify({ type: 'final', httpStatus: 200, status: 'complete', response: { content: 'Bitcoin', toolCalls: [], reasoning: '**Checking prices**' } }) + '\n');
+  });
+  await new Promise<void>(resolve => server.listen(socketPath, resolve));
+  try {
+    const provider = createHostedProvider({ socketPath, runId: 'run-1', sessionId: 'session-1' });
+    const thought: string[] = [];
+    const first = await provider.complete([{ role: 'user', content: 'price?' }], { operationId: 'run-1:llm:0', onTextDelta: () => undefined, onReasoningDelta: text => thought.push(text) });
+    expect(thought).toEqual(['**Checking prices**']);
+    expect(first.reasoning).toBe('**Checking prices**');
+    streamed = false;
+    const second = await provider.complete([{ role: 'user', content: 'hi' }], { operationId: 'run-1:llm:1' });
+    expect(second.reasoning).toBe('Greeting back.');
+  } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); await rm(home, { recursive: true, force: true }); }
+});

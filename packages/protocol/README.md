@@ -37,7 +37,12 @@ strings (`"1000000"` = 1 USDC). Floats are rejected.
 `assistant.delta`, `assistant.message`, `tool.started`, `tool.finished`,
 `artifact.created`, `usage.updated`, `approval.required`, `funding.required`,
 `delegation.required`, `payment.unknown`, `checkpoint.completed`,
-`run.finished`, `runtime.error`.
+`run.finished`, `runtime.error`, `user.message`, `assistant.reasoning`.
+
+`assistant.reasoning` is the model's readable reasoning for one call (a
+provider's summary or thinking text, never an encrypted part), sent as it
+arrives under the call's id (`reasoningId`, the `model.started` `callId`),
+before the steps the call led to.
 
 `run.finished` carries one of the typed outcomes: `completed`, `idle`,
 `waiting_for_funds`, `waiting_for_approval`, `waiting_for_delegation`,

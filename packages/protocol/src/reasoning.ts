@@ -19,3 +19,10 @@ export function stripReasoning(text: string): string {
   if (close !== -1 && !rest.slice(0, close).includes("<think>")) rest = rest.slice(close + "</think>".length);
   return rest === text ? text : rest.trim();
 }
+
+/**
+ * The most of one model call's reasoning a hosted run carries: the gateway
+ * sends no more, and the runtime shows no more. Readable summaries run to a
+ * few hundred characters; this bounds a model that thinks aloud at length.
+ */
+export const MAX_REASONING_CHARS = 20_000;
