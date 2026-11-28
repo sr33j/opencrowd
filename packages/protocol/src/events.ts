@@ -95,6 +95,22 @@ export const AssistantDeltaEventSchema = z.looseObject({
   })
 });
 
+/**
+ * The model's reasoning for one call, in the readable form its provider
+ * returned (a summary, or thinking text), as it arrives. Every delta of a call
+ * carries that call's id; the conversation joins them. A provider that returns
+ * nothing readable (encrypted reasoning, or none) produces no event.
+ */
+export const AssistantReasoningEventSchema = z.looseObject({
+  ...runScoped,
+  type: z.literal("assistant.reasoning"),
+  payload: z.looseObject({
+    reasoningId: IdSchema,
+    delta: z.string(),
+    ...turnField
+  })
+});
+
 export const AssistantMessageEventSchema = z.looseObject({
   ...runScoped,
   type: z.literal("assistant.message"),
@@ -313,6 +329,7 @@ export const EVENT_TYPES = [
   "command.rejected",
   "run.state",
   "assistant.delta",
+  "assistant.reasoning",
   "assistant.message",
   "user.message",
   "model.started",
@@ -339,6 +356,7 @@ export const EventSchema = z.discriminatedUnion("type", [
   CommandRejectedEventSchema,
   RunStateEventSchema,
   AssistantDeltaEventSchema,
+  AssistantReasoningEventSchema,
   AssistantMessageEventSchema,
   ModelStartedEventSchema,
   ModelFinishedEventSchema,

@@ -322,3 +322,32 @@ it("tells the model a timed-out paid call may have been charged, and not to retr
   // ceiling is 45 minutes.
   expect(toolDeadlineMs("run_shell")).toBeGreaterThan(2_700_000);
 });
+
+it("shows the model's reasoning for each call before the steps it led to, streamed or whole (w133)", async () => {
+  const home = await root(), events: Event[] = [];
+  let turn = 0;
+  const provider = { complete: async (_messages: unknown, context?: { onTextDelta?: (d: string) => void; onReasoningDelta?: (d: string) => void }) => {
+    turn++;
+    if (turn === 1) {
+      // Streamed: the summary arrives in pieces, and the final answer carries it whole too.
+      context?.onReasoningDelta?.("**Choosing a provider**\n\n");
+      context?.onReasoningDelta?.("skyquote is cheapest.");
+      return { content: "", reasoning: "**Choosing a provider**\n\nskyquote is cheapest.", toolCalls: [{ id: "shell-1", name: "run_shell", arguments: { command: "printf hi" } }] };
+    }
+    // One body (Venice, a proxy service): the reasoning only in the answer.
+    return { content: "done", reasoning: "Writing the answer.", toolCalls: [] };
+  } };
+  const worker = new MachineWorker({ agentHome: home, provider: () => provider,
+    toolExecutor: async () => ({ ok: true, data: { stdout: "hi" } }), output: line => events.push(JSON.parse(line)) });
+  await worker.initialize(); await worker.handleLine(JSON.stringify(start())); await worker.drain();
+  const calls = events.filter(e => e.type === "model.started") as any[];
+  const reasoning = events.filter(e => e.type === "assistant.reasoning") as any[];
+  const joined = (id: string) => reasoning.filter(e => e.payload.reasoningId === id).map(e => e.payload.delta).join("");
+  // Once per call, never twice: streamed pieces are not repeated from the final answer.
+  expect(joined(calls[0].payload.callId)).toBe("**Choosing a provider**\n\nskyquote is cheapest.");
+  expect(joined(calls[1].payload.callId)).toBe("Writing the answer.");
+  // Before the step the call led to.
+  const at = (e: Event) => events.indexOf(e);
+  const step = events.find(e => e.type === "tool.started")!;
+  expect(reasoning.filter(e => e.payload.reasoningId === calls[0].payload.callId).every(e => at(e) < at(step))).toBe(true);
+});
