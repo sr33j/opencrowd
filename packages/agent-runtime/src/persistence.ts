@@ -1,4 +1,5 @@
 import { endpointKey } from "./service-strategy.js";
+import type { LoopState } from "./loops.js";
 
 /**
  * How a run keeps going when something it tried fails (owner, 2026-11-24:
@@ -40,9 +41,21 @@ export interface PersistenceState {
   wrapUp?: { reason: string; turn: number; kind: "max_turns" | "no_progress" };
   /** Empty endings asked about (once). */
   emptyAnswers?: number;
+  /** What this run has already done, to notice it doing it again (loops.ts). */
+  loop?: LoopState;
 }
 
 export const newPersistenceState = (): PersistenceState => ({ failedCalls: {}, endpointFailures: {}, fruitlessTurns: 0 });
+
+/**
+ * The safety ceiling on one run's turns (w134). It is not how a run is meant
+ * to end: budgets are (the run's, the schedule's daily cap, the mission's), and
+ * a run that stops making progress is caught by the failure streak below and
+ * by the loop check (loops.ts). It was 100, and a daily Taskmarket sweep that
+ * needed more ended there twice, 47 minutes in, with nothing finished. This is
+ * only against a runaway bug, and a hosted run that reaches it is continued.
+ */
+export const MAX_TURNS = 1000;
 
 /** Failures at one endpoint before it is marked bad for the rest of the run. */
 export const BAD_ENDPOINT_FAILURES = 3;
@@ -177,3 +190,9 @@ export function wrapUpPrompt(reason: string): string {
     + "Do not apologise or ask to be allowed to continue.";
 }
 
+/** The last turn of a hosted run at its turn ceiling: the handoff the run CrowdCode starts next reads first. */
+export function handoffPrompt(reason: string): string {
+  return `CrowdCode is pausing this run: ${reason} This is your last turn in it: call only complete_session (any other tool will not run). `
+    + "Write the handoff the next run will start from, which the owner also reads: what is done, with the results, figures, identifiers and file paths; "
+    + "what is still to do; and the exact next step. Do not apologise, and do not repeat work in it.";
+}

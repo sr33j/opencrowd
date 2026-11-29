@@ -14,6 +14,10 @@ summaries: `main` at ef540ab, with the one-line digest, against the summary bran
     then questions about the logs.
   - `assistant_mission`: 7 wakes of small tasks; preferences and facts given in
     passing on wakes 2 and 3 have to be applied on wake 6 and recalled on wake 7.
+  - `sweep_cycle` (w134): the Taskmarket chief's daily sweep with a stand-in CLI
+    that logs every call: install, start, inbox, list, then inspect 12 bounties
+    with long outputs. Its recall is `no_redo` (no call run twice) and
+    `started_once`; production runs redid the whole cycle after each compaction.
 - `run.mjs`: one run of one arm against a built opencrowd checkout (`--root`),
   paying for the model from the AgentCash wallet at `AGENTCASH_WALLET_PATH`. The
   arm is the build; `--arm` only labels it. `--window 32000` forces compaction

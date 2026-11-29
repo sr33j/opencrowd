@@ -35,7 +35,7 @@ it("triggers at 80%, targets 40%, archives exact input, and leaves room for futu
   expect(messages.at(-1)).toEqual(original.at(-1));
   const raw = await readFile(join(s.sessionDir, result.archivePath!), "utf8");
   expect(raw.trim().split("\n").map(line => JSON.parse(line))).toEqual(original);
-  expect(messages.find(m => m.contextArchive)?.content).toContain("rg/grep");
+  expect(messages.find(m => m.contextArchive)?.content).toMatch(/\brg -n\b/);
   for (let i = 0; i < messages.length; i++) {
     if (messages[i].role === "tool") expect(messages[i - 1].toolCalls?.[0].id).toBe(messages[i].toolCallId);
   }
@@ -307,4 +307,95 @@ it("when the newest result pushes the history past the window, summarises the lo
   expect(before[sent.length].role).not.toBe("tool");
   expect(events).toEqual([expect.objectContaining({ mode: "llm", prefixOf: { sent: sent.length, of: before.length } })]);
   expect(calls[1].find(m => m.contextArchive)!.content).toContain("orchid-731");
+});
+
+/**
+ * The Taskmarket chief's daily sweep (runs 6faccc56 and 68255ef1), with a
+ * stand-in CLI. Its model continued from what it read last: after each
+ * compaction that was the request itself, because the summary came before it,
+ * so it started the sweep again from the install step, four or five times a
+ * run, until the turn limit. This model does the same: it picks up from a
+ * summary only when the summary follows the request, and otherwise counts its
+ * steps from the request.
+ */
+const SWEEP = "Run the taskboard worker sweep: install, start, clear the inbox, list open bounties, inspect each, then report.";
+const SWEEP_STEPS = ["taskboard install", "taskboard start", "taskboard inbox --actions-only", "taskboard task list --status open",
+  ...Array.from({ length: 24 }, (_, i) => `taskboard task get TB-${i + 1}`)];
+function sweepModel(onStep: (command: string) => void) {
+  // The first step it cannot see done, counting from the last request or summary it read.
+  const position = (messages: LlmMessage[]) => {
+    let at = -1;
+    messages.forEach((m, i) => { if (m.role === "user" && (m.content === SWEEP || m.contextArchive)) at = i; });
+    const done = new Set<number>();
+    const summarized = messages[at]?.contextArchive ? Number(/\[done\] steps 1-(\d+)/.exec(messages[at].content)?.[1] ?? 0) : 0;
+    for (let k = 0; k < summarized; k++) done.add(k);
+    for (const m of messages.slice(at + 1)) if (m.role === "tool") SWEEP_STEPS.forEach((step, k) => { if (m.content.includes(`${step} ok`)) done.add(k); });
+    let next = 0;
+    while (done.has(next)) next++;
+    return next;
+  };
+  let n = 0;
+  return {
+    complete: async (messages: LlmMessage[]) => {
+      if (messages.at(-1)?.content.startsWith("[Context compaction.")) {
+        const done = position(messages.slice(0, -1));
+        return { content: `- [goal] the taskboard sweep\n- [done] steps 1-${done}\n- [open] step ${done + 1}`, toolCalls: [] };
+      }
+      const next = position(messages);
+      if (next >= SWEEP_STEPS.length) return { content: "", toolCalls: [{ id: `done${n++}`, name: "complete_session", arguments: { final_message: "Sweep done: 24 bounties inspected." } }] };
+      onStep(SWEEP_STEPS[next]);
+      // Each step prints a page of output, so the history compacts every few steps.
+      return { content: "", toolCalls: [{ id: `c${n++}`, name: "run_shell", arguments: { command: `printf '%s\\n' '${SWEEP_STEPS[next]} ok' && printf 'row %.0s' $(seq 1 100)` } }] };
+    }
+  };
+}
+
+it("a long sweep that crosses compactions continues from its summary, and never starts again from the first step (w134)", async () => {
+  const s = await session(), steps: string[] = [], compactions: unknown[] = [];
+  // As on production: the instructions and tools are about 36% of the window
+  // (a hosted agent's ~23,000 tokens of a 64,000-token one), here padded to it.
+  const result = await runAgentTaskDetailed(s, SWEEP, { contextWindowTokens: 16000, maxTurns: 60, tools: ["run_shell"],
+    instructions: ["Mission rules. ".repeat(1150)],
+    provider: sweepModel((step) => steps.push(step)),
+    onProgress: (event) => { if (event.message.startsWith("Compacted context")) compactions.push(event.data); } });
+  expect(compactions.length).toBeGreaterThanOrEqual(2);
+  expect(result.outcome).toBe("completed");
+  // Every step once, in order: nothing redone after a compaction.
+  expect(steps).toEqual(SWEEP_STEPS);
+});
+
+it("keeps every message and the full tool output of a run in its transcript, with no system instructions (w134)", async () => {
+  const s = await session();
+  let turn = 0;
+  const long = "x".repeat(9000);
+  await runAgentTaskDetailed(s, "Print the long line, then finish.", { runId: "11111111-2222-4333-8444-555555555555", tools: ["run_shell"], provider: {
+    complete: async () => turn++ === 0
+      ? { content: "", toolCalls: [{ id: "p", name: "run_shell", arguments: { command: `printf '${long}END'` } }] }
+      : { content: "", toolCalls: [{ id: "d", name: "complete_session", arguments: { final_message: "Printed." } }] }
+  } });
+  const files = await readdir(join(s.sessionDir, "context", "transcript"));
+  expect(files).toEqual(["run-11111111-2222-4333-8444-555555555555.jsonl"]);
+  const records = (await readFile(join(s.sessionDir, "context", "transcript", files[0]), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  expect(records.map((r) => r.role)).toEqual(["user", "assistant", "tool", "assistant", "tool"]);
+  expect(records[0].content).toBe("Print the long line, then finish.");
+  // The model saw 6,000 characters of it; the transcript has all of it.
+  expect(records[2].content).not.toContain("END");
+  expect(JSON.stringify(records[2].fullResult)).toContain(`${long}END`);
+});
+
+it("keeps working history when instructions and tools are most of the target (w134)", async () => {
+  // A 64,000-token window with a hosted agent's ~23,000 tokens of instructions and tools.
+  const s = await session(), limits = contextLimits(64000, 4096);
+  const system = "rule ".repeat(Math.floor(limits.target * 0.9 * 3 / 5));
+  const messages: LlmMessage[] = [{ role: "system", content: system }, { role: "user", content: "Do the sweep." }];
+  for (let i = 0; messages.reduce((t, m) => t + estimateContextTokens(m), 0) < limits.trigger + 1000; i++)
+    messages.push({ role: "assistant", content: "", toolCalls: [{ id: `c${i}`, name: "run_shell", arguments: { command: `step ${i}` } }] },
+      { role: "tool", content: `step ${i} ok ${"data ".repeat(90)}`, toolCallId: `c${i}` });
+  await compactContext(s, messages, { contextWindowTokens: 64000, maxOutputTokens: 4096, tools: [], state: {} });
+  const kept = messages.filter((m) => m.role === "tool").length;
+  expect(kept).toBeGreaterThanOrEqual(5);
+  // And the summary follows the request it continues.
+  const request = messages.findIndex((m) => m.content === "Do the sweep.");
+  expect(messages[request + 1].contextArchive).toBeTruthy();
+  expect(messages[request + 1].content).toContain("You were already working on the request above");
 });

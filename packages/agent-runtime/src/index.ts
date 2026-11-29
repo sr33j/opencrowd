@@ -64,7 +64,9 @@ export * from "./non-answer.js";
 import { isNonAnswer } from "./non-answer.js";
 import { heldStopNudge, unresolvedHoldsNote, withHoldsNote } from "./unresolved-holds.js";
 import { fallbackNote } from "./model-fallback.js";
-import { newPersistenceState, recordResult, recordTurn, refuseRepeat, strategyNudge, wrapUpPrompt, wrapUpReason, type PersistenceState } from "./persistence.js";
+import { MEMORY_PROMPT, transcriptWriter } from "./transcript.js";
+import { compacted, loopMessage, loopStopReason, newLoopState, recordCall, type LoopVerdict } from "./loops.js";
+import { handoffPrompt, MAX_TURNS, newPersistenceState, recordResult, recordTurn, refuseRepeat, strategyNudge, wrapUpPrompt, wrapUpReason, type PersistenceState } from "./persistence.js";
 
 export interface LlmMessage {
   /** Internal archive marker; adapters omit it from provider requests. */
@@ -946,6 +948,9 @@ export async function runAgentTaskDetailed(session: SessionState, task: string, 
   return message === result.summary.final_message ? result : { ...result, summary: { ...result.summary, final_message: message } };
 }
 
+/** Which loop verdict of one tool batch wins: ending the run, then telling it, then the post-compaction check. */
+const LOOP_RANK = { restart: 0, nudge: 1, stop: 2 } as const;
+
 /** Continuations of an answer cut off by the model's output limit before it is delivered as it stands. */
 const OUTPUT_CONTINUATIONS = 3;
 
@@ -989,6 +994,8 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     "Try to solve the user's task completely. Use local files and bash when they are sufficient, but remember they are bounded by the user's installed tools, credentials, network, open ports, and process lifetime.",
     "Before repeatedly fighting the local environment, decide whether the task needs external capability such as hosting, persistent infrastructure, remote compute, specialized APIs, live data, or access the user's device does not have."
   ];
+  // w134: a run that forgot what it had done redid it, cycle after cycle.
+  if (!options.chatOnly) systemPromptParts.push(MEMORY_PROMPT);
   if (options.hosted) systemPromptParts.push(
     "You operate this service for its owner. Inference and paid tools debit its USDC wallet. When authorized to build or sell a service, take concrete steps within the owner's configured scope and budget. Ask only for missing information or permissions that materially block progress. Report actual costs and outcomes. Financial sustainability is the owner's business objective; respect their stop controls.",
     "You are a continuous autonomous agent, not a turn-based assistant. Maintain unfinished goals, promised follow-ups, recurring work, and conditions worth monitoring. When future work would clearly help, proactively create a persistent automation instead of waiting for the owner to say schedule. Use a one-time automation for a future reminder or follow-up and a cron automation for monitoring, recurring reports, or maintenance. It runs in this same conversation. Never create duplicates or noisy schedules, and always tell the owner exactly what you created, its timezone, and next run.",
@@ -1110,9 +1117,22 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
   const money = newMoneyTrack();
   const financialPrefix = "Current hosted financial snapshot: ";
   const financialNote = "[Automatic note from CrowdCode, not written by the user; do not reply to it. ";
-  if (!options.resume) await options.onMessage?.({ role: "user", content: task });
+  // Every message, word for word, in this run's transcript (transcript.ts), then to the caller.
+  const transcript = transcriptWriter(session, options.runId, (error) =>
+    options.onProgress?.({ type: "complete", message: `Could not write the run transcript: ${error.message}` }));
+  const onMessage = async (message: LlmMessage, fullResult?: unknown) => {
+    await transcript.append(message, fullResult);
+    await options.onMessage?.(message);
+  };
+  if (!options.resume) await onMessage({ role: "user", content: task });
 
-  const maxTurns = options.maxTurns ?? 100;
+  const maxTurns = options.maxTurns ?? MAX_TURNS;
+  // A hosted run that reaches the ceiling is continued by CrowdCode in a new
+  // run of the same conversation (control's scheduleContinuation), so its last
+  // turn writes the handoff that run starts from, not a final answer.
+  const ceilingReason = options.hosted
+    ? `this run reached its safety limit of ${maxTurns.toLocaleString("en-US")} turns. Its work is saved, and it continues automatically in a new run.`
+    : `it reached its limit of ${maxTurns} turns.`;
   let completionNudges = options.resume?.completionNudges ?? 0;
   let pendingFinalMessage = options.resume?.pendingFinalMessage;
   // Once a completion gate holds a finished answer, the extra turn it buys is
@@ -1150,7 +1170,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
       outputContinuationPrefix = "";
       await checkpoint(turn);
     }
-    for (const message of fresh) await options.onMessage?.({ role: "user", content: message.prompt });
+    for (const message of fresh) await onMessage({ role: "user", content: message.prompt });
     if (pending.length) await options.inbox?.delivered(pending.map(m => m.id));
     return fresh.length > 0;
   };
@@ -1198,9 +1218,9 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
   /** CrowdCode ends the run: the next turn may only deliver (persistence.ts). */
   const beginWrapUp = async (turn: number, reason: string, kind: "max_turns" | "no_progress") => {
     persistence.wrapUp = { reason, turn, kind };
-    const message = { role: "user", content: wrapUpPrompt(reason) } as LlmMessage;
+    const message = { role: "user", content: kind === "max_turns" && options.hosted ? handoffPrompt(reason) : wrapUpPrompt(reason) } as LlmMessage;
     messages.push(message);
-    await options.onMessage?.(message);
+    await onMessage(message);
     await checkpoint(turn);
   };
   /**
@@ -1220,7 +1240,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     persistence.emptyAnswers = (persistence.emptyAnswers ?? 0) + 1;
     const message = { role: "user", content: "CrowdCode: your last reply was empty, and the owner sees only your final answer. Continue the task, or call complete_session with the complete answer: what you found or did, and anything still blocked." } as LlmMessage;
     messages.push(message);
-    await options.onMessage?.(message);
+    await onMessage(message);
     await checkpoint(turn + 1);
     return true;
   };
@@ -1249,7 +1269,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     if (!restored && persistence.wrapUp && turn > persistence.wrapUp.turn + 1) return finishWrapUp(turn - 1, pendingFinalMessage);
     // The last turn of a long run delivers what it has, instead of ending on a line about turns.
     if (!restored && turn === maxTurns - 1 && turn > 0 && !persistence.wrapUp && !holding() && !options.chatOnly) {
-      await beginWrapUp(turn, `it reached its limit of ${maxTurns} turns.`, "max_turns");
+      await beginWrapUp(turn, ceilingReason, "max_turns");
     }
     const completedTools: Record<string, ToolResult> = Object.assign(Object.create(null), restored?.completedTools ?? {});
     options.onProgress?.({ type: "calling_llm", message: `Calling LLM provider (turn ${turn + 1}/${maxTurns})` });
@@ -1277,6 +1297,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
           ...(options.onTurnTextDelta && !finalAnswerHeld ? { onTextDelta: (delta: string) => options.onTurnTextDelta!(delta, { turn }) } : {}),
           checkpoint: () => checkpoint(turn),
           onCompaction: async (result) => {
+            compacted(persistence.loop ??= newLoopState());
             await atomicWrite(conversationPath(session), messages.filter(m => m.role !== "system")
               .map(message => JSON.stringify({ type: "message", message }) + "\n").join(""));
             // Say what went where, not only how much: a summarized exchange is
@@ -1317,7 +1338,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
       // reflection, a review acknowledgement), and owners read it appended to
       // a third of their replies (SRI-66). It stays in the history and is
       // marked, so a host can keep it out of the conversation.
-      await options.onMessage?.(finalAnswerHeld ? { ...assistantMessage, housekeeping: true } : assistantMessage);
+      await onMessage(finalAnswerHeld ? { ...assistantMessage, housekeeping: true } : assistantMessage);
     }
     await checkpoint(turn, response, completedTools);
     if (isOutputLimitFinishReason(response.finishReason)) {
@@ -1339,7 +1360,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
           : "Your previous response hit the provider output limit. Any tool calls in that response were discarded and did not execute. If you were calling a tool, issue a complete, shorter tool call. Otherwise continue the answer exactly where it stopped. Put only the remaining suffix in complete_session.final_message; OpenCrowd will prepend the saved prefix. Do not repeat completed material."
       };
       messages.push(nudge);
-      await options.onMessage?.(nudge);
+      await onMessage(nudge);
       continue;
     }
     if (response.toolCalls.length === 0) {
@@ -1366,7 +1387,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
         const content = blocker ? (revise ? `You cannot finish yet: ${blocker}` : gateNudge(blocker)) : answerNudge();
         const nudge: LlmMessage = { role: "user", content };
         messages.push(nudge);
-        await options.onMessage?.(nudge);
+        await onMessage(nudge);
         await checkpoint(turn + 1);
         continue;
       }
@@ -1419,6 +1440,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     }
     // What this batch achieved, for the no-progress count (persistence.ts).
     const batchResults: { name: string; ok: boolean }[] = [];
+    let loopVerdict: LoopVerdict | undefined;
     /** Runs one call on whichever surface owns it. The refusals before it stay in the loop. */
     const invoke = (call: LlmToolCall, args: Record<string, unknown>, parallel?: ParallelSlot): Promise<ToolResult> => {
       const meta: ToolCallContext = { toolCallId: call.id, ...(parallel ? { parallel } : {}) };
@@ -1543,6 +1565,9 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
         // A failure changes the run's strategy; it never ends the run (persistence.ts).
         const strategy = recordResult(persistence, call.name, callArguments, result, refused || isStandingRuleRefusal(result.error));
         if (strategy) result = { ...result, error: `${result.error ?? "failed"}\n\nWhat to do next: ${strategy}` };
+        // Work this run has already done, done again (loops.ts).
+        const verdict = recordCall(persistence.loop ??= newLoopState(), call.name, callArguments);
+        if (verdict && (!loopVerdict || LOOP_RANK[verdict.kind] > LOOP_RANK[loopVerdict.kind])) loopVerdict = verdict;
       }
       batchResults.push({ name: call.name, ok: result.ok });
       // Includes a settled service payment and changed approvals, when
@@ -1571,7 +1596,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
         messages.push(toolMessage);
         completedTools[call.id] = result;
         await checkpoint(turn, response, completedTools);
-        await options.onMessage?.(toolMessage);
+        await onMessage(toolMessage, result);
       }
     }
     // Finish the entire tool batch before injecting messages or completing.
@@ -1579,14 +1604,14 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     // Failures change strategy; only a long streak with nothing working ends the run, and then it delivers.
     if (!restored) recordTurn(persistence, batchResults);
     if (!completionCall && !persistence.wrapUp && !holding()) {
-      const reason = wrapUpReason(persistence);
+      const reason = wrapUpReason(persistence) ?? (loopVerdict?.kind === "stop" ? loopStopReason(loopVerdict) : undefined);
       if (reason) await beginWrapUp(turn + 1, reason, "no_progress");
       else {
-        const nudge = strategyNudge(persistence);
+        const nudge = loopVerdict ? loopMessage(loopVerdict) : strategyNudge(persistence);
         if (nudge) {
           const nudgeMessage = { role: "user", content: nudge } as LlmMessage;
           messages.push(nudgeMessage);
-          await options.onMessage?.(nudgeMessage);
+          await onMessage(nudgeMessage);
           await checkpoint(turn + 1);
         }
       }
@@ -1611,7 +1636,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
           earlyStopNudges += 1;
           const earlyMessage = { role: "user", content: early } as LlmMessage;
           messages.push(earlyMessage);
-          await options.onMessage?.(earlyMessage);
+          await onMessage(earlyMessage);
           await checkpoint(turn + 1);
           continue;
         }
@@ -1625,7 +1650,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
           heldStopNudges += 1;
           const heldMessage = { role: "user", content: held } as LlmMessage;
           messages.push(heldMessage);
-          await options.onMessage?.(heldMessage);
+          await onMessage(heldMessage);
           await checkpoint(turn + 1);
           continue;
         }
@@ -1651,7 +1676,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
           content
         } as LlmMessage;
         messages.push(gateMessage);
-        await options.onMessage?.(gateMessage);
+        await onMessage(gateMessage);
         await checkpoint(turn + 1);
         continue;
       }
@@ -1683,7 +1708,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
   if (backgroundSubagents.size > 0) {
     await drainBackground();
   }
-  const summary = await completeSession(session, [pendingFinalMessage?.trim(), `${CROWDCODE_STOP}it reached its limit of ${maxTurns} turns.`].filter(Boolean).join("\n\n"));
+  const summary = await completeSession(session, [pendingFinalMessage?.trim(), `${CROWDCODE_STOP}${ceilingReason}`].filter(Boolean).join("\n\n"));
   return { outcome: "max_turns", summary, turns: maxTurns };
 }
 
