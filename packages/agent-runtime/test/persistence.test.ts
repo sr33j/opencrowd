@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createSession } from "@opencrowd/core";
+import { createSession, executeTool } from "@opencrowd/core";
 import { runAgentTaskDetailed } from "../src/index.js";
 import { sellerSays } from "../src/hosted-economy.js";
 import { newPersistenceState, recordResult, refuseRepeat, WRAP_UP_TURNS } from "../src/persistence.js";
@@ -124,5 +124,58 @@ describe("the seller's reason in the error line", () => {
     expect(sellerSays("<!DOCTYPE html><html>502</html>", "text/html")).toBe("");
     expect(sellerSays(JSON.stringify({ error: "bad key Bearer abcdefghijklmnopqrstuvwxyz0123" }))).not.toContain("abcdefghijklmnop");
     expect(sellerSays("x".repeat(1000)).length).toBeLessThan(310);
+  });
+});
+
+describe("a run that repeats its own work is told, then ended; the turn count is only a safety ceiling (w134)", () => {
+  // Runs 6faccc56 and 68255ef1: every call succeeded, so only the 100-turn stop ended them.
+  const CYCLE = ["taskboard --network base start", "taskboard --network base inbox --actions-only", "taskboard --network base task get TB-7 | head -40"];
+  // A stand-in CLI behind run_shell; every other tool is the real one.
+  const shell = () => vi.fn(async (name: string, args: Record<string, unknown>, context: Parameters<typeof executeTool>[2]) => name === "run_shell"
+    ? { ok: true, data: { stdout: `${String(args.command).split(" ")[2]} ok`, exit_code: 0 } }
+    : executeTool(name as Parameters<typeof executeTool>[0], args, context));
+  const told = (messages: { role?: string; content: string }[]) => messages.some((m) => m.role === "user" && m.content.includes("repeated work this run had already done"));
+
+  it("tells a looping run what it repeats and where its results are, then ends it with what it has", async () => {
+    let n = 0, toldAt = -1;
+    const provider = { complete: vi.fn(async (messages: { role?: string; content: string }[]) => {
+      if (toldAt < 0 && told(messages)) toldAt = n;
+      if (wrapping(messages)) return done("Started and checked the inbox; TB-7 needs a stake.");
+      // The same cycle, reworded each time round, as the model did.
+      const command = n % 2 ? `timeout 60s ${CYCLE[n % 3]} 2>&1` : CYCLE[n % 3];
+      return call(`c${n++}`, "run_shell", { command });
+    }) };
+    const result = await runAgentTaskDetailed(await session(), "Run the taskboard sweep.", { provider, toolExecutor: shell(), tools: ["run_shell"], knowledge: false, maxTurns: 300 });
+    expect(toldAt).toBeGreaterThan(0);
+    expect(JSON.stringify(provider.complete.mock.calls)).toContain("rg -n -o");
+    expect(result.outcome).toBe("stopped");
+    expect(result.summary.final_message).toMatch(/^Started and checked the inbox[\s\S]*Stopped by CrowdCode: it kept repeating the same steps/);
+    expect(n).toBeLessThan(60);
+  });
+
+  it("does not count status reads, and leaves a run doing new work alone", async () => {
+    let n = 0;
+    const provider = { complete: vi.fn(async () => n >= 80 ? done("Inspected 40 bounties.")
+      : n % 2 ? call(`c${n++}`, "get_budget_status", {}) : call(`c${n++}`, "run_shell", { command: `taskboard task get TB-${n}` })) };
+    const result = await runAgentTaskDetailed(await session(), "Inspect every bounty.", { provider, toolExecutor: shell(), tools: ["run_shell", "get_budget_status"], knowledge: false });
+    expect(result.outcome).toBe("completed");
+    expect(provider.complete.mock.calls.some(([messages]) => told(messages))).toBe(false);
+  });
+
+  it("lets a run go past 100 turns, and a hosted run at its ceiling hands off to the run that continues it", async () => {
+    let n = 0;
+    const provider = { complete: vi.fn(async () => n >= 150 ? done("All 150 done.") : call(`c${n++}`, "run_shell", { command: `taskboard task get TB-${n}` })) };
+    const long = await runAgentTaskDetailed(await session(), "Inspect every bounty.", { provider, toolExecutor: shell(), tools: ["run_shell"], knowledge: false });
+    expect(long.outcome).toBe("completed");
+    expect(long.turns).toBeGreaterThan(100);
+
+    let m = 0;
+    const handoff = { complete: vi.fn(async (messages: { role?: string; content: string }[]) =>
+      String(messages.filter((x) => x.role === "user").at(-1)?.content).includes("Write the handoff")
+        ? done("Done: TB-1 to TB-5. Next: TB-6.")
+        : call(`h${m++}`, "run_shell", { command: `taskboard task get TB-${m}` })) };
+    const ceiling = await runAgentTaskDetailed(await session(), "Inspect every bounty.", { provider: handoff, toolExecutor: shell(), tools: ["run_shell"], knowledge: false, hosted: true, maxTurns: 6 });
+    expect(ceiling.outcome).toBe("max_turns");
+    expect(ceiling.summary.final_message).toMatch(/^Done: TB-1 to TB-5\. Next: TB-6\.\n\nStopped by CrowdCode: this run reached its safety limit of 6 turns\. Its work is saved, and it continues automatically in a new run\./);
   });
 });

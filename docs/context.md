@@ -16,7 +16,8 @@ cached tokens) calibrates estimates upward during the run. These are estimates,
 not exact provider token counts.
 
 Compaction triggers above 80% of the context window, or earlier when the response
-reserve requires it. The target is 40%. The runtime first archives the complete
+reserve requires it. The target is 40%, or, when the system instructions and tools
+are most of that, half of the room between them and the trigger (below). The runtime first archives the complete
 pre-compaction messages, then replaces large tool outputs with references, and
 then removes older complete exchanges. System instructions, the original user
 request and the latest user request are protected. Oversized protected inputs
@@ -108,6 +109,70 @@ turn N+2  request = same system + summary + kept + new    → answer   (cached a
 
 `CompactionResult.summary` reports whether the model wrote the summary, the
 tokens and cost of asking, and how long it took.
+
+## Where the summary goes, and how much history stays (w134)
+
+On 2026-11-28 and 11-29 the Taskmarket chief's daily sweep (runs 6faccc56 and
+68255ef1) ended at the turn limit twice, after going round the same cycle four
+or five times: install the skill, `start`, `inbox`, `task list`, `task get` on
+the same bounties. Two things in compaction made it forget:
+
+- The summary was inserted before the request it continued. After a
+  compaction that removed the work on the request, the request was the newest
+  thing the model read, and it started it again. Now, when exchanges after the
+  latest request are removed, the summary goes right after that request, with
+  a line saying the work was already under way and not to redo what it lists
+  as done.
+- Its runs had a 64,000-token window, and its instructions and tools were some
+  23,000 of the 25,600 the 40% target allows, so each compaction removed all
+  of its working history and the next came eight turns later. When 40% would
+  leave less, the target is now the fixed prefix plus half of the room between
+  it and the trigger. (Its runs should also have had the model's real
+  1,050,000-token window; that was the host's bug, fixed in the parent
+  repository.)
+
+```text
+before:  system · [summary] · request                      ← reads the request last, starts over
+after:   system · request · [summary + "already working"] · newest exchanges
+```
+
+## Transcript
+
+`sessions/<session-id>/context/transcript/run-<run-id>.jsonl` (`local-<time>`
+for a CLI run) holds every message a run adds, as it is added: the request,
+each reply and tool call, each tool result, and CrowdCode's own notes. A tool
+result also carries `fullResult`, the result before it was cut for the model
+(6,000 characters of stdout). System instructions are left out. It is
+append-only and one file per run, so a finished run's file never changes and
+the state backup does not upload it again. `messages.jsonl` is the current
+context, rewritten at every checkpoint; it is not a transcript.
+
+The system prompt says where it is, and every archive pointer gives the search
+to copy: `rg -n -o '.{0,120}keyword.{0,240}' context/ | tail -30`, which prints
+each match with a bounded amount around it rather than a whole JSONL line. The
+hosted image has `rg`, `jq` and `fd`, with a ripgrep config that caps line width
+for any other search.
+
+## Loops
+
+`loops.ts` notices a run doing again what it already did, which the failure
+streak below cannot see when every call succeeds. Each call becomes keys (a
+shell command's steps with their words sorted and pipes, redirections and
+`timeout` removed; any other tool's name and arguments); status reads are not
+counted. When 12 of the last 16 counted calls repeat earlier ones, the run is
+told what it is repeating and where its results are; if it trips again before
+it does new work, it is asked to deliver what it has and finish, as
+`Stopped by CrowdCode: it kept repeating the same steps…`. After a compaction,
+four repeats in the first six calls get the same message at once. Against the
+production runs with 60 or more tool calls from 2026-11-09 to 11-29, 68255ef1
+is told at turn 34 of 100, and runs that only re-read their rules or to-dos
+are not.
+
+The turn ceiling is 1,000 (`MAX_TURNS`), against runaway bugs only; budgets
+are the real limit. A hosted run that reaches it spends its last turn on a
+handoff, ends `max_turns` with "Its work is saved, and it continues
+automatically in a new run", and CrowdCode continues it in the same
+conversation.
 
 ## Archives
 

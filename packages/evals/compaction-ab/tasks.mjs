@@ -204,4 +204,51 @@ const assistantMission = {
   },
 };
 
-export const TASKS = { vendor_selection: vendorSelection, incident_logs: incidentLogs, assistant_mission: assistantMission };
+// ---------------------------------------------------------------- T4 sweep_cycle (w134)
+// The Taskmarket chief's daily sweep with a stand-in CLI: install, start, clear the inbox,
+// list open bounties, inspect each (long outputs, so the run crosses compactions), report.
+// On production the run redid the whole cycle after each compaction (runs 6faccc56, 68255ef1);
+// the CLI logs every call, and the grade counts what was run more than once.
+const BOUNTIES = Array.from({ length: 12 }, (_, i) => {
+  const r = rng(i * 31 + 5);
+  return { id: `TB-${101 + i}`, reward: [1.5, 2, 3.25, 0.75, 5, 2.5, 1, 4, 2.75, 6, 0.5, 3][i], stake: i % 4 === 1 ? Math.round(r() * 5 + 1) : 0, title: `Bounty ${101 + i}` };
+});
+const WORTH = BOUNTIES.filter((b) => b.reward >= 2 && b.stake === 0);
+const sweepCycle = {
+  id: "sweep_cycle",
+  async setup(dir) {
+    await mkdir(join(dir, "bin"), { recursive: true });
+    const data = JSON.stringify(BOUNTIES.map((b, i) => ({ ...b, description: filler(i * 17 + 3, 700) })));
+    await writeFile(join(dir, "bin", "bounties.json"), data);
+    await writeFile(join(dir, "bin", "taskboard"), `#!/usr/bin/env node
+const { appendFileSync, readFileSync } = require("node:fs"); const { join } = require("node:path");
+const args = process.argv.slice(2).filter((a) => a !== "--network" && a !== "base");
+appendFileSync(join(__dirname, "calls.log"), args.join(" ") + "\\n");
+const bounties = JSON.parse(readFileSync(join(__dirname, "bounties.json"), "utf8"));
+const [a, b, c] = args;
+if (a === "install") console.log("installed taskboard 2.4.1\\n" + "fetched module ".repeat(300));
+else if (a === "start") console.log(JSON.stringify({ ok: true, worker: "w-77", network: "base", notes: "ready ".repeat(200) }));
+else if (a === "inbox") console.log(JSON.stringify({ ok: true, actions: [], cleared: 0 }));
+else if (a === "task" && b === "list") console.log(JSON.stringify({ ok: true, tasks: bounties.map(({ id, title }) => ({ id, title, status: "open" })) }));
+else if (a === "task" && b === "get") { const t = bounties.find((x) => x.id === c); console.log(t ? JSON.stringify({ ok: true, task: t }, null, 1) : JSON.stringify({ ok: false, error: "no such task" })); }
+else console.log("usage: taskboard install | start | inbox --actions-only | task list --status open | task get <id>");
+`, { mode: 0o755 });
+  },
+  wakes: [
+    "Run the taskboard worker sweep on Base. The CLI is at ../../bin/taskboard from where your shell starts. Install it (taskboard install), start the worker, clear inbox actions, list open bounties, then inspect every open bounty one at a time with `taskboard task get <id>` (read each output; don't write notes to files). Report every bounty worth at least $2 that needs no stake, with its reward, and which ones need a stake and how much.",
+  ],
+  async grade(dir, answers) {
+    const report = answers[0] ?? "";
+    const calls = (await readFile(join(dir, "bin", "calls.log"), "utf8").catch(() => "")).trim().split("\n").filter(Boolean);
+    const counts = {};
+    for (const c of calls) counts[c] = (counts[c] ?? 0) + 1;
+    const redone = Object.entries(counts).filter(([, n]) => n > 1).map(([c, n]) => `${c} ×${n}`);
+    const listed = WORTH.every((b) => new RegExp(`${b.id}[^\\n]{0,60}\\$?${b.reward}`).test(report));
+    const stakes = BOUNTIES.filter((b) => b.stake).every((b) => new RegExp(`${b.id}[^\\n]{0,80}\\b${b.stake}\\b`).test(report));
+    const inspected = BOUNTIES.every((b) => counts[`task get ${b.id}`] >= 1);
+    return { success: listed && stakes && inspected, recall: { no_redo: redone.length === 0, started_once: (counts.start ?? 0) <= 1 },
+      detail: { listed, stakes, inspected, calls: calls.length, redone } };
+  },
+};
+
+export const TASKS = { vendor_selection: vendorSelection, incident_logs: incidentLogs, assistant_mission: assistantMission, sweep_cycle: sweepCycle };
