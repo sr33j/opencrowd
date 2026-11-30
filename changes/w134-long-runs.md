@@ -13,3 +13,6 @@
     where the results are, then ended with what it has if it continues.
   - The turn limit is a 1,000-turn safety ceiling (`MAX_TURNS`). A hosted run that reaches it
     writes a handoff and says it continues in a new run.
+  - The loop check reads a quoted script or heredoc as one step (its text's hash), so two
+    different `python3 -c '…; …'` one-liners no longer share fragments and count as repeats;
+    it looks at the last 20 calls.
