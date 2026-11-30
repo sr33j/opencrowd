@@ -26,8 +26,12 @@ export interface McpConnectionOptions {
   log?: (message: string) => void;
 }
 
+/** The child an SDK stdio transport spawned (not public SDK API; read defensively). */
+type SpawnedChild = { stdin?: { destroy(): void } | null; stdout?: { destroy(): void } | null; stderr?: { destroy(): void } | null };
+
 export class McpConnection {
   private client?: Client;
+  private transport?: Transport;
   private connecting?: Promise<Client>;
   private instructionsText?: string;
 
@@ -72,8 +76,16 @@ export class McpConnection {
   }
 
   async close(): Promise<void> {
+    const child = (this.transport as { _process?: SpawnedChild } | undefined)?._process;
     await this.client?.close().catch(() => undefined);
+    // The SDK ends the vendor's stdin, then signals the process it spawned.
+    // Under `npx` that is npm, whose `sh -c` (dash on Debian and Ubuntu)
+    // does not pass the signal on: a vendor that ignores stdin EOF
+    // (crowdcode-mcp 0.13.10 with a backend request open) outlives it and
+    // holds our end of its pipes, so the CLI never exits. Let go of them.
+    for (const stream of [child?.stdin, child?.stdout, child?.stderr]) stream?.destroy();
     this.client = undefined;
+    this.transport = undefined;
     this.connecting = undefined;
   }
 
@@ -89,6 +101,7 @@ export class McpConnection {
           ? this.options.transportFactory(this.config)
           : new (await import("@modelcontextprotocol/sdk/client/stdio.js")).StdioClientTransport({ command: this.config.command, args: this.config.args, stderr: "ignore" });
         const client = new Client({ name: "opencrowd", version: "0.1.0" });
+        this.transport = transport;
         await client.connect(transport);
         this.client = client;
         this.instructionsText = client.getInstructions();
