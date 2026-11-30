@@ -26,9 +26,11 @@ import { ARCHIVE_SEARCH } from "./transcript.js";
  * new work is forgiven. Separately, a run that redoes old steps right after
  * its context was compacted is pointed at its summary and archive at once.
  *
- * Thresholds were set against the production runs with 60 or more tool calls
- * from 2026-11-09 to 11-29: 68255ef1 trips at turn 33 of 100, and runs that
- * only re-read their rules or to-dos do not trip.
+ * Thresholds were set against the 14 production runs with 60 or more tool
+ * calls from 2026-11-09 to 11-29: 12 repeats in 20 calls tells 68255ef1 at
+ * turn 33 of 100, the chief's other long sweeps (e913792e, 67cf0d1e) and a run
+ * that searched for the same image service six times (d20be67e), and none of
+ * the other ten.
  */
 export interface LoopState {
   /** Call keys made in this run (hashed), with how many times. */
@@ -44,11 +46,11 @@ export interface LoopState {
 }
 
 /** Calls the window looks at. */
-export const LOOP_WINDOW = 16;
+export const LOOP_WINDOW = 20;
 /** Repeats among them that mean the run is going round in circles. */
 export const LOOP_REPEATS = 12;
 /** At or below this many repeats in a full window, the run is doing new work again. */
-const LOOP_RECOVERED = 4;
+const LOOP_RECOVERED = 5;
 /** After a compaction: the first calls checked, and how many repeats mean it restarted. */
 export const RESTART_CALLS = 6, RESTART_REPEATS = 4;
 /** Keys remembered; older ones are forgotten first. */
@@ -81,9 +83,15 @@ function shellStep(segment: string): string | undefined {
   return words.map((word) => word.replace(/^['"]+|['"]+$/g, "")).sort().join(" ");
 }
 
-/** The steps a shell command takes: a heredoc is its body's hash, a pipeline is its first command. */
+/**
+ * The steps a shell command takes: a heredoc is its body's hash, a quoted
+ * string is its content's hash, a pipeline is its first command. Quotes go
+ * before splitting, so `python3 -c 'import json; d=…'` is one step and not
+ * fragments that two different scripts would share (run a3adc073).
+ */
 export function shellSteps(command: string): string[] {
-  const withoutBodies = command.replace(/<<-?\s*['"]?(\w+)['"]?([\s\S]*?)\n\1(?=\s|$)/g, (_all, _tag, body: string) => ` heredoc:${hash(body)} `);
+  const withoutBodies = command.replace(/<<-?\s*['"]?(\w+)['"]?([\s\S]*?)\n\1(?=\s|$)/g, (_all, _tag, body: string) => ` heredoc:${hash(body)} `)
+    .replace(/'[^']*'|"(?:[^"\\]|\\.)*"/g, (quoted) => `q:${hash(quoted.slice(1, -1))}`);
   return withoutBodies.split(/\n|&&|\|\||;/)
     .map((segment) => segment.split(/(?<!\|)\|(?!\|)/)[0])
     .map(shellStep).filter((step): step is string => step !== undefined);

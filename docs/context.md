@@ -158,15 +158,16 @@ for any other search.
 `loops.ts` notices a run doing again what it already did, which the failure
 streak below cannot see when every call succeeds. Each call becomes keys (a
 shell command's steps with their words sorted and pipes, redirections and
-`timeout` removed; any other tool's name and arguments); status reads are not
-counted. When 12 of the last 16 counted calls repeat earlier ones, the run is
+`timeout` removed, quoted strings and heredocs as a hash of their text; any
+other tool's name and arguments); status reads are not counted. When 12 of
+the last 20 counted calls repeat earlier ones, the run is
 told what it is repeating and where its results are; if it trips again before
 it does new work, it is asked to deliver what it has and finish, as
 `Stopped by CrowdCode: it kept repeating the same steps…`. After a compaction,
 four repeats in the first six calls get the same message at once. Against the
 production runs with 60 or more tool calls from 2026-11-09 to 11-29, 68255ef1
-is told at turn 34 of 100, and runs that only re-read their rules or to-dos
-are not.
+is told at turn 33 of 100, as are the same chief's other long sweeps and a run
+that searched for the same image service six times; the other ten are not.
 
 The turn ceiling is 1,000 (`MAX_TURNS`), against runaway bugs only; budgets
 are the real limit. A hosted run that reaches it spends its last turn on a
