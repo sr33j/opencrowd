@@ -13,7 +13,8 @@
 // had started kept `doctor` and headless runs from exiting. Nothing ran the
 // default vendors from a clean machine, so nothing saw it.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { closeSync, openSync, readFileSync } from "node:fs";
 import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -23,17 +24,30 @@ const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const cli = resolve(process.argv[2] ?? join(root, "apps", "cli", "dist", "index.js"));
 const DOCTOR_TIMEOUT_MS = 240_000;
 
-function doctor(home, configDir) {
+// Waits for the doctor process itself to exit (not for every descendant to
+// close its pipes), with output in a file. On a timeout it prints the process
+// tree, so CI shows what kept the CLI alive.
+async function doctor(home, configDir) {
   const started = Date.now();
-  const result = spawnSync(process.execPath, [cli, "doctor"], {
+  const log = join(home, "doctor.log");
+  const out = openSync(log, "w");
+  const child = spawn(process.execPath, [cli, "doctor"], {
     cwd: home,
     env: { ...process.env, HOME: home, USERPROFILE: home, OPENCROWD_CONFIG_DIR: configDir, XDG_CONFIG_HOME: join(home, ".config") },
-    encoding: "utf8",
-    timeout: DOCTOR_TIMEOUT_MS,
+    stdio: ["ignore", out, out],
   });
+  closeSync(out);
+  const exited = await new Promise((resolveExit) => {
+    const timer = setTimeout(() => resolveExit(false), DOCTOR_TIMEOUT_MS);
+    child.on("exit", () => { clearTimeout(timer); resolveExit(true); });
+  });
+  const output = readFileSync(log, "utf8");
+  if (!exited) {
+    const tree = spawnSync("ps", ["-ef", "--forest"], { encoding: "utf8" }).stdout ?? "";
+    child.kill("SIGKILL");
+    assert.fail(`doctor did not exit within ${DOCTOR_TIMEOUT_MS / 1000}s:\n${output}\nprocesses:\n${tree}`);
+  }
   const seconds = Math.round((Date.now() - started) / 1000);
-  const output = `${result.stdout ?? ""}${result.stderr ?? ""}`;
-  assert.notEqual(result.error?.code, "ETIMEDOUT", `doctor did not exit within ${DOCTOR_TIMEOUT_MS / 1000}s:\n${output}`);
   const line = (name) => output.split("\n").find((entry) => entry.includes(` ${name} `)) ?? `(no "${name}" line)`;
   return { output, seconds, line };
 }
@@ -43,7 +57,7 @@ try {
   // 1. Defaults, clean machine: both vendors connect.
   const fresh = join(temporary, "fresh");
   await mkdir(fresh);
-  const defaults = doctor(fresh, join(fresh, "config"));
+  const defaults = await doctor(fresh, join(fresh, "config"));
   assert.match(defaults.line("agentcash vendor"), /^\s+ok\s/, `AgentCash vendor did not start:\n${defaults.output}`);
   assert.match(defaults.line("crowdcode vendor"), /^\s+ok\s/, `CrowdCode vendor did not start:\n${defaults.output}`);
   console.log(`smoke: default vendors start on a clean machine (${defaults.seconds}s)`);
@@ -55,7 +69,7 @@ try {
     configVersion: 3,
     mcpServers: { crowdcode: { command: process.execPath, args: ["-e", "process.exit(1)"] } },
   }));
-  const failing = doctor(broken, join(broken, "config"));
+  const failing = await doctor(broken, join(broken, "config"));
   assert.match(failing.line("crowdcode vendor"), /FAIL.*crowdcode vendor could not start/, failing.output);
   console.log(`smoke: a vendor that cannot start is named and doctor exits (${failing.seconds}s)`);
 } finally {
