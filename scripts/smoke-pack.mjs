@@ -1,4 +1,5 @@
 // Exercise the npm tarball outside the repository without making paid calls.
+// The vendor check needs the network; it reads a balance and a score and spends nothing.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, readdir, realpath, rm, symlink } from "node:fs/promises";
@@ -40,7 +41,9 @@ try {
   const result = JSON.parse(run("run", "--headless", "--test-mode", "--prompt", "smoke: buy a mock service and review it", "--output", "json", "--workspace", join(temporary, "demo")));
   assert.equal(result.outcome, "completed");
   assert.ok(result.service_calls.length > 0, "packed CLI must complete the mock purchase lifecycle");
-  console.log("smoke: packed CLI, knowledge tree, and eval assets passed");
+  // The packed CLI's default vendors start on a clean machine (network, no spending).
+  execFileSync(process.execPath, [join(root, "scripts", "smoke-vendors.mjs"), cli], { cwd: temporary, env, stdio: "inherit" });
+  console.log("smoke: packed CLI, knowledge tree, eval assets and vendors passed");
 } finally {
   await rm(temporary, { recursive: true, force: true });
 }

@@ -88,3 +88,8 @@ Use it only if the train itself is broken.
 
 Internal workspace packages are bundled into the CLI and are not published.
 The packed-package smoke test uses mock purchases and performs no paid calls.
+It also runs `smoke:vendors`: `opencrowd doctor` in a clean HOME must start
+AgentCash and CrowdCode from their pinned npm releases and exit. That needs the
+network and spends nothing. When you change a vendor pin
+(`packages/core/src/config.ts`), run `npm run smoke:vendors` on Linux; a pin
+that cannot install there takes every paid call down with it.

@@ -20,8 +20,8 @@ export async function runDoctor(log: (line: string) => void): Promise<boolean> {
       name: "node runtime",
       run: async () => {
         const major = Number(process.versions.node.split(".")[0]);
-        if (major < 20) {
-          throw new Error(`Node ${process.versions.node} is too old; OpenCrowd needs >= 20`);
+        if (major < 22) {
+          throw new Error(`Node ${process.versions.node} is too old; OpenCrowd needs >= 22`);
         }
         return `node ${process.versions.node}`;
       }

@@ -26,5 +26,9 @@ jobs:
       - run: npm run deadcode
       - run: npm test
       - run: npm run smoke
+      # Network, no spending: doctor on a clean HOME must start AgentCash and
+      # CrowdCode from their pinned npm releases, and exit.
+      - name: default vendors start on a clean machine
+        run: npm run smoke:vendors
       - name: command docs drift check
         run: node scripts/generate-command-docs.mjs --check

@@ -13,6 +13,7 @@ import {
   readLedger,
   createSession,
   DEFAULT_CONFIG,
+  SHIPPED_CROWDCODE_PINS,
   executeTool,
   listArtifacts,
   loadConfig,
@@ -74,12 +75,14 @@ describe("OpenCrowd session defaults", () => {
     const dir = join(await tempRoot(), "config");
     process.env.OPENCROWD_CONFIG_DIR = dir;
     await mkdir(dir, { recursive: true });
-    for (const version of ["0.5", "0.5.2", "0.5.3", "0.6.0", "0.7.0", "0.8.0", "0.9.0", "0.4.0"]) {
+    for (const version of [...SHIPPED_CROWDCODE_PINS, "0.4.0"]) {
       await writeFile(join(dir, "config.json"), JSON.stringify({ mcpServers: {
         crowdcode: { command: "npx", args: ["--yes", `crowdcode-mcp@${version}`], allow: ["get_service_score"] }
       }}));
       const config = await loadConfig();
-      expect(config.mcpServers.crowdcode?.args).toEqual(["--yes", `crowdcode-mcp@${["0.5", "0.5.2", "0.5.3", "0.6.0", "0.7.0", "0.8.0", "0.9.0"].includes(version) ? "0.9.1" : version}`]);
+      expect(config.mcpServers.crowdcode?.args).toEqual(SHIPPED_CROWDCODE_PINS.includes(version)
+        ? DEFAULT_CONFIG.mcpServers.crowdcode!.args
+        : ["--yes", `crowdcode-mcp@${version}`]);
       expect(config.mcpServers.crowdcode?.allow).toEqual(["get_service_score"]);
       expect(config.mcpServers.agentcash).toBeDefined();
     }

@@ -37,6 +37,11 @@ export class McpConnection {
     private readonly options: McpConnectionOptions = {}
   ) {}
 
+  /** The command line this connection spawns, for error messages. */
+  command(): string {
+    return [this.config.command, ...this.config.args].join(" ");
+  }
+
   instructions(): string | undefined {
     return this.instructionsText;
   }

@@ -59,7 +59,9 @@ export const DEFAULT_CONFIG: OpenCrowdConfig = {
   configVersion: 3,
   mcpServers: {
     agentcash: { command: "npx", args: ["--yes", "agentcash@0.17"] },
-    crowdcode: { command: "npx", args: ["--yes", "crowdcode-mcp@0.9.1"] }
+    // 0.13.6 and later install without onnxruntime-node's native download,
+    // whose Linux x64 asset 404s: 0.9.1 could not start on Linux at all.
+    crowdcode: { command: "npx", args: ["--yes", "crowdcode-mcp@0.13.10"] }
   },
   // GAIA provider benchmark (2026-08-25): same-model BlockRun matched the
   // current route's accuracy and completed the sample 6.7x faster. The
@@ -115,6 +117,9 @@ export async function updateConfig(patch: Partial<OpenCrowdConfig>): Promise<Ope
   return next;
 }
 
+/** CrowdCode pins earlier releases shipped as the default; a config holding one follows the current default. */
+export const SHIPPED_CROWDCODE_PINS: readonly string[] = ["0.5", "0.5.2", "0.5.3", "0.6.0", "0.7.0", "0.8.0", "0.9.0", "0.9.1"];
+
 function normalizeConfig(value: unknown): OpenCrowdConfig {
   const raw = value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
@@ -136,7 +141,7 @@ function normalizeConfig(value: unknown): OpenCrowdConfig {
   // Upgrade previously shipped defaults, preserving other custom pins, commands,
   // allowlists, and extra vendor options.
   if (servers.crowdcode?.command === "npx" &&
-      ["0.5", "0.5.2", "0.5.3", "0.6.0", "0.7.0", "0.8.0", "0.9.0"].some(version => JSON.stringify(servers.crowdcode!.args) === JSON.stringify(["--yes", `crowdcode-mcp@${version}`]))) {
+      SHIPPED_CROWDCODE_PINS.some(version => JSON.stringify(servers.crowdcode!.args) === JSON.stringify(["--yes", `crowdcode-mcp@${version}`]))) {
     servers.crowdcode = { ...servers.crowdcode, args: [...DEFAULT_CONFIG.mcpServers.crowdcode!.args] };
   }
   return {
