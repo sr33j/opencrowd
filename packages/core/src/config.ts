@@ -61,7 +61,8 @@ export const DEFAULT_CONFIG: OpenCrowdConfig = {
     agentcash: { command: "npx", args: ["--yes", "agentcash@0.17"] },
     // 0.13.6 and later install without onnxruntime-node's native download,
     // whose Linux x64 asset 404s: 0.9.1 could not start on Linux at all.
-    crowdcode: { command: "npx", args: ["--yes", "crowdcode-mcp@0.13.10"] }
+    // 0.13.11 exits when its stdin closes, so it is never left orphaned.
+    crowdcode: { command: "npx", args: ["--yes", "crowdcode-mcp@0.13.11"] }
   },
   // GAIA provider benchmark (2026-08-25): same-model BlockRun matched the
   // current route's accuracy and completed the sample 6.7x faster. The
