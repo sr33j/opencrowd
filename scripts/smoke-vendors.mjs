@@ -48,8 +48,26 @@ async function doctor(home, configDir) {
     assert.fail(`doctor did not exit within ${DOCTOR_TIMEOUT_MS / 1000}s:\n${output}\nprocesses:\n${tree}`);
   }
   const seconds = Math.round((Date.now() - started) / 1000);
+  // Nothing doctor started may outlive it: a vendor left behind (orphaned
+  // when npx did not pass the SDK's SIGTERM on) runs until reboot.
+  const survivors = await vendorsOf(home);
+  assert.equal(survivors, "", `vendor processes outlived doctor:\n${survivors}`);
   const line = (name) => output.split("\n").find((entry) => entry.includes(` ${name} `)) ?? `(no "${name}" line)`;
   return { output, seconds, line };
+}
+
+/** Processes still running from this HOME's npx cache (Linux and macOS). */
+async function vendorsOf(home) {
+  if (process.platform === "win32") return "";
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const listed = (spawnSync("ps", ["-eo", "pid,ppid,args"], { encoding: "utf8" }).stdout ?? "")
+      .split("\n").filter((row) => row.includes(join(home, ".npm"))).join("\n");
+    if (!listed) return "";
+    // A vendor that is shutting down gets a few seconds to finish.
+    await new Promise((resolveWait) => setTimeout(resolveWait, 1_000));
+    if (attempt === 9) return listed;
+  }
+  return "";
 }
 
 const temporary = await realpath(await mkdtemp(join(tmpdir(), "opencrowd-vendors-")));
