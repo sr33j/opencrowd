@@ -28,6 +28,10 @@ npm install -g opencrowd   # or: npx opencrowd
 opencrowd
 ```
 
+It needs Node.js 22 or newer. On Linux, install bubblewrap (`bwrap`) so
+`run_shell` commands run confined to the workspace; without it they run
+unconfined, and `opencrowd doctor` says so.
+
 The TUI renders immediately from local state; the AgentCash and CrowdCode
 vendors, wallet balance, and model catalog initialize concurrently in the
 background. `opencrowd doctor` diagnoses local dependencies, provider
