@@ -66,7 +66,7 @@ import { heldStopNudge, unresolvedHoldsNote, withHoldsNote } from "./unresolved-
 import { fallbackNote } from "./model-fallback.js";
 import { MEMORY_PROMPT, transcriptWriter } from "./transcript.js";
 import { compacted, loopMessage, loopStopReason, newLoopState, recordCall, type LoopVerdict } from "./loops.js";
-import { handoffPrompt, MAX_TURNS, newPersistenceState, recordResult, recordTurn, refuseRepeat, strategyNudge, wrapUpPrompt, wrapUpReason, type PersistenceState } from "./persistence.js";
+import { handoffPrompt, MAX_TURNS, newPersistenceState, recordResult, recordTurn, refuseRepeat, strategyNudge, wrapUpAllows, wrapUpPrompt, wrapUpReason, type PersistenceState } from "./persistence.js";
 
 export interface LlmMessage {
   /** Internal archive marker; adapters omit it from provider requests. */
@@ -827,7 +827,16 @@ export interface AgentRunOptions {
    * run describes this run so far, so a gate can ask only when it is worth a turn.
    */
   completionGate?: (alreadyNudged?: boolean, run?: CompletionSignals) => Promise<CompletionGateResult>;
+  /**
+   * Asked once when CrowdCode itself ends the run (a wrap-up, not a hosted
+   * handoff): what the run may still file in its last turn, and with which
+   * tools, or undefined (economy-tools.ts WRAP_UP_REQUEST, w139).
+   */
+  wrapUpRequest?: (run?: CompletionSignals) => Promise<WrapUpFiling | undefined>;
 }
+
+/** One request a run CrowdCode is ending may still file: the ask, and the tools that run for it, once each. */
+export interface WrapUpFiling { ask: string; tools: string[] }
 
 /**
  * What a completion gate may know about the run it is about to let finish,
@@ -1217,8 +1226,12 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
   };
   /** CrowdCode ends the run: the next turn may only deliver (persistence.ts). */
   const beginWrapUp = async (turn: number, reason: string, kind: "max_turns" | "no_progress") => {
-    persistence.wrapUp = { reason, turn, kind };
-    const message = { role: "user", content: kind === "max_turns" && options.hosted ? handoffPrompt(reason) : wrapUpPrompt(reason) } as LlmMessage;
+    // A hosted run at its ceiling is continued, not ended: its handoff asks for nothing else.
+    const handoff = kind === "max_turns" && !!options.hosted;
+    const filing = handoff || options.chatOnly ? undefined
+      : await options.wrapUpRequest?.(completionSignals(messages, task, turn, pendingFinalMessage));
+    persistence.wrapUp = { reason, turn, kind, ...(filing ? { filing: [...filing.tools] } : {}) };
+    const message = { role: "user", content: handoff ? handoffPrompt(reason) : wrapUpPrompt(reason, filing) } as LlmMessage;
     messages.push(message);
     await onMessage(message);
     await checkpoint(turn);
@@ -1511,7 +1524,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
           // The owner's standing no-action rule, enforced before any tool runs (SRI-166).
           result = { ok: false, error: checkAction(options.actionPolicy, policyState, call.name, callArguments)! };
           refused = true;
-        } else if (persistence.wrapUp && turn >= persistence.wrapUp.turn && call.name !== "complete_session") {
+        } else if (persistence.wrapUp && turn >= persistence.wrapUp.turn && !wrapUpAllows(persistence.wrapUp, call.name)) {
           result = { ok: false, error: "Not run: CrowdCode is ending this run, and only complete_session runs now. Deliver your answer with it." };
           refused = true;
         } else if (!completedTools[call.id] && refuseRepeat(persistence, call.name, callArguments, serviceLog.inspected)) {
