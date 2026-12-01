@@ -42,7 +42,30 @@ export interface ContextState {
    * here instead, so every compaction is followed by room to work in.
    */
   compactedTo?: number;
+  /**
+   * How many times this run has compacted for price alone: the window, the
+   * transport and the seller would all have taken the request as it was.
+   * Each one doubles the history the next may leave (`PRICE_BACKOFF_MAX`).
+   */
+  priceCompactions?: number;
 }
+
+/**
+ * How many times a run's price allowance may double, one doubling per
+ * compaction made for price alone: at most four times the allowance.
+ *
+ * A compaction made for price that comes round again is evidence the work
+ * needs more history than the allowance holds, and each one costs a summary
+ * call and a turn the cache cannot serve. On 2026-12-01 a run on
+ * `google/gemini-4-neon` read four saved search results, about 13,000 tokens,
+ * and had 12,000 to hold them in after each compaction: it was compacted
+ * seven times in ten minutes, lost the results each time, read them again,
+ * and never wrote its answer. The detector stopped it at $3.20, 80% of it
+ * summaries and cold turns (w140). Doubling gives such a run room after its
+ * first or second compaction, and caps what a turn's history may cost at four
+ * times `CONTEXT_COST_BUDGET_USD`.
+ */
+export const PRICE_BACKOFF_MAX = 2;
 
 /** What the seller charges, for deciding how much history a turn can afford. */
 export interface ModelPrices {
@@ -305,7 +328,8 @@ export async function compactContext(session: SessionState, messages: LlmMessage
   // exchange, the summary of them, and finally the owner's request itself. The
   // model woke with a pointer to a file 35 times in 91 calls and spent $10
   // re-reading its own archive.
-  const cost = costTriggerTokens({ ...options.prices, cachedFraction: options.state.cachedFraction });
+  const allowance = costTriggerTokens({ ...options.prices, cachedFraction: options.state.cachedFraction });
+  const cost = allowance === undefined ? undefined : allowance * 2 ** Math.min(options.state.priceCompactions ?? 0, PRICE_BACKOFF_MAX);
   const fixed = count(messages.filter((message) => message.role === "system"));
   // Never sooner than half an allowance past where the last compaction ended.
   const priced = cost === undefined ? undefined
@@ -335,6 +359,8 @@ export async function compactContext(session: SessionState, messages: LlmMessage
   const transportLimit = retry ? Math.floor(Math.min(byteCeiling, bytes(messages) * 0.5)) : byteCeiling;
   if (tokensBefore <= trigger && bytes(messages) <= transportLimit && messages.length <= MODEL_MAX_MESSAGES && !retry)
     return { tokensBefore, tokensAfter: tokensBefore };
+  // Nothing but the price asked for this one.
+  const forPrice = !retry && tokensBefore <= limits.trigger && bytes(messages) <= transportLimit && messages.length <= MODEL_MAX_MESSAGES;
 
   // Content-addressed snapshots make a crash before the checkpoint idempotent.
   // Each message also has a plain-text file: grep/sed can inspect huge inputs
@@ -570,5 +596,6 @@ export async function compactContext(session: SessionState, messages: LlmMessage
     throw new Error(`Context cannot fit after compaction: system instructions, tools and required references exceed the input budget. Original context: ${archivePath}`);
   messages.splice(0, messages.length, ...current());
   options.state.compactedTo = tokensAfter;
+  if (forPrice) options.state.priceCompactions = (options.state.priceCompactions ?? 0) + 1;
   return { tokensBefore, tokensAfter, archivePath, summarized: dropped.length, saved: saved.size, ...(summaryUsage ? { summary: summaryUsage } : {}) };
 }

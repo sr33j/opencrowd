@@ -342,3 +342,46 @@ it("still compacts a cheap model's chat at its price, counted over the instructi
   expect(result.tokensAfter).toBeLessThanOrEqual(15_500 + 25_300);
   expect(result.tokensAfter).toBeGreaterThan(15_000);
 });
+
+/**
+ * The owner's run of 2026-12-01 (w140): `google/gemini-4-neon` at $3 a million
+ * with no cached price known, about 18,000 tokens of instructions and tools,
+ * and an answer that needs every one of its saved search results in front of
+ * it at once. A result compaction has turned into a pointer is read again.
+ */
+const PIECES = 12;
+function researchModel(reads: number[]) {
+  let n = 0;
+  const inView = (messages: LlmMessage[]) => Array.from({ length: PIECES }, (_, k) =>
+    messages.some((m) => m.role === "tool" && m.content.includes(`PIECE ${k} `)));
+  return {
+    complete: async (messages: LlmMessage[]) => {
+      n++;
+      if (messages.at(-1)?.content.startsWith("[Context compaction."))
+        return { content: "- [goal] write the post from the four saved searches\n- [open] check every figure against them", toolCalls: [] };
+      const missing = inView(messages).findIndex((seen) => !seen);
+      if (missing < 0) return { content: "", toolCalls: [{ id: `done${n}`, name: "complete_session", arguments: { final_message: "The post, every figure checked." } }] };
+      reads.push(missing);
+      // Worded a little differently each time, as the model's own reads were.
+      return { content: "", toolCalls: [{ id: `r${n}`, name: "run_shell", arguments: {
+        command: `printf 'PIECE ${missing} ' && head -c 5800 /dev/zero | tr '\\0' r # pass ${n}` } }] };
+    },
+  };
+}
+
+it("a run whose working set outgrows its price allowance gets room to finish instead of compacting the same reads away (w140)", async () => {
+  const s = await session(), reads: number[] = [], compactions: unknown[] = [];
+  const result = await runAgentTaskDetailed(s, "Write the post, checking every figure against the saved searches.", {
+    contextWindowTokens: 1_048_576, maxOutputTokens: 4096, maxTurns: 80, tools: ["run_shell"],
+    prices: { inputPriceUsdPerMillion: 3 },
+    instructions: ["Hosted rules. ".repeat(3_600)],
+    provider: researchModel(reads),
+    onProgress: (event) => { if (event.message.startsWith("Compacted context")) compactions.push(event.data); },
+  });
+  expect(result.outcome).toBe("completed");
+  // It compacted, as a $3 model's run should, and then had room for the work.
+  expect(compactions.length).toBeGreaterThanOrEqual(1);
+  expect(compactions.length).toBeLessThanOrEqual(3);
+  // Each result read at most twice: once, and once more after a compaction.
+  for (let k = 0; k < PIECES; k++) expect(reads.filter((r) => r === k).length).toBeLessThanOrEqual(2);
+}, 60_000);
