@@ -700,7 +700,7 @@ export function hostedDynamicTools(economy: HostedEconomy) {
   const tools = economyTools(economy);
   const plan = economy.planFunding;
   const definitions = tools.definitions.map(tool => tool.name === "get_wallet_status"
-    ? { ...tool, description: "Read this hosted agent's USDC wallet: the total across networks, each network's balance (Base, Solana, Tempo), what each can spend after payment holds and (on Base) hosting owed, and authoritative current-run inference spending, service spending, transfer fees, payment holds and authorized budget. A payment on a network needs that network's spendable balance. Read-only." }
+    ? { ...tool, description: "Read the USDC wallet this hosted agent pays from (in a mission, the mission's one wallet): the total across networks, each network's balance (Base, Solana, Tempo), what each can spend after payment holds and (on Base) hosting owed, and authoritative current-run inference spending, service spending, transfer fees, payment holds and authorized budget. A payment on a network needs that network's spendable balance. Read-only." }
     : tool.name === "bridge_usdc" ? HOSTED_BRIDGE_TOOL : tool);
   return {
     ...tools,

@@ -85,12 +85,12 @@ export async function executeTool(name: ToolName, args: Record<string, unknown>,
         return ok(await completeSession(context.session, requiredString(args.final_message, "final_message")));
       case "deploy_service":
       case "publish_site":
-        return { ok: false, error: `${name} is only available to hosted OpenCrowd agents; this run has no hosting supervisor` };
+        return { ok: false, error: `${name} is only available to hosted CrowdCode agents; this run has no hosting supervisor` };
       case "request_secret":
       case "vault_request":
-        return { ok: false, error: `${name} is only available to hosted OpenCrowd agents` };
+        return { ok: false, error: `${name} is only available to hosted CrowdCode agents` };
       case "automations":
-        return { ok: false, error: `${name} is only available to hosted OpenCrowd agents` };
+        return { ok: false, error: `${name} is only available to hosted CrowdCode agents` };
       case "submit_harness_feedback":
         // Hosted runs send it to CrowdCode through the supervisor; here it stays on this machine.
         return ok(await recordLocalHarnessFeedback(context.session, args));
