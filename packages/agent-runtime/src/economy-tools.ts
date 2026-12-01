@@ -1,9 +1,11 @@
 import type { EconomyGateway } from "@opencrowd/economy";
-import type { CompletionGateResult, CompletionSignals, DynamicToolsOption } from "./index.js";
+import type { CompletionGateResult, CompletionSignals, DynamicToolsOption, WrapUpFiling } from "./index.js";
 import { countShortfall } from "./service-strategy.js";
 
 export interface EconomyTools extends DynamicToolsOption {
   completionGate(alreadyNudged?: boolean, run?: CompletionSignals): Promise<CompletionGateResult>;
+  /** What a run CrowdCode is ending may still file in its last turn, once (w139), or undefined. */
+  wrapUpRequest(run?: CompletionSignals): Promise<WrapUpFiling | undefined>;
 }
 
 /** A run at least this long earned a reflection on what would have helped. */
@@ -92,6 +94,19 @@ export const REFLECTION_NUDGE = `Before this run ends, reflect once. ${ROUTE_GAP
 export const SHORT_RUN_NUDGE = `This run is ending short of its task: it could not finish, delivered a partial result or needed a costly workaround. ${ROUTE_GAP} If an external service would have let you finish, call request_service once for it: input, output, problem, builds_on (what it could be built from today: an official API, a licensed dataset, existing paid services, a human-ops team), frequency (one_off, per_task_like_this or recurring) and price_per_call (an estimate, not a budget). Describe a reusable service, never this task's answer restated. A prior purchase or spending permission is not required. If a paid call worked but fell short of the task (a cap, partial coverage, a workaround) and you have not reviewed that endpoint in this run, also call review_paid_service once for it, stating the limit against the task; CrowdCode already judges every other paid call you made. Skip both if the task did in fact finish without a workaround. Then call complete_session again to finish.`;
 
 /**
+ * Asked instead of either, once, of a run CrowdCode itself is ending: a long
+ * streak of turns in which nothing worked (persistence.ts). On 2026-12-01 such
+ * runs had filed no request in a fortnight, while completed runs filed 136: a
+ * run that never calls complete_session never meets the reflection. It is part
+ * of the run's last turn, not an extra one, and like the others it is asked
+ * once and needs no purchase. The run's other endings get nothing: a failure
+ * or a spent budget cannot take a turn, and a cancel is someone's stop.
+ */
+export const WRAP_UP_REQUEST = `Before you finish, once: ${ROUTE_GAP} If a paid external service would have let this run finish, call request_service once in this turn too: input, output, problem, builds_on (what it could be built from today: an official API, a licensed dataset, existing paid services, a human-ops team), frequency (one_off, per_task_like_this or recurring) and price_per_call (an estimate, not a budget). Describe a reusable service, never this task's answer restated. Skip both if nothing qualifies.`;
+/** The tools besides complete_session a run CrowdCode is ending may call, once each, when asked to file. */
+export const WRAP_UP_FILING_TOOLS = ["request_service", "submit_harness_feedback"] as const;
+
+/**
  * The paid tools, and the one thing they ask of a run before it completes:
  * an optional reflection on which services would have helped. No review is
  * ever owed: CrowdCode's gateway judges every settled hosted purchase by
@@ -124,6 +139,13 @@ export function economyTools(economy: Pick<EconomyGateway, "definitions" | "exec
       const status = await economy.execute("crowdcode_status", {});
       if (!status.ok || !(status.data as { enabled?: boolean })?.enabled) return undefined;
       return endedShort(run) ? SHORT_RUN_NUDGE : REFLECTION_NUDGE;
+    },
+    wrapUpRequest: async (run?: CompletionSignals) => {
+      if (reflected || !supportsReflection || !reflectionTrigger(run)) return undefined;
+      reflected = true;
+      const status = await economy.execute("crowdcode_status", {});
+      if (!status.ok || !(status.data as { enabled?: boolean })?.enabled) return undefined;
+      return { ask: WRAP_UP_REQUEST, tools: [...WRAP_UP_FILING_TOOLS] };
     }
   };
 }

@@ -513,6 +513,7 @@ export class MachineWorker {
         ...(dynamicTools ? {
           dynamicTools: { definitions: dynamicTools.definitions, execute: (name, args, _operationId, meta) => record(name, args, () => dynamicTools.execute(name, args, `${run.checkpoint?.turn ?? 0}:${callOf(name, meta)?.id}`), name, meta) },
           completionGate: (alreadyNudged, signals) => dynamicTools!.completionGate(alreadyNudged, signals),
+          wrapUpRequest: (signals) => dynamicTools!.wrapUpRequest(signals),
           ...await this.capabilityIndex(session, run, !!run.checkpoint)
         } : {}),
         onCheckpoint: async (checkpoint) => {

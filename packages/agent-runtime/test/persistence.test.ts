@@ -6,6 +6,7 @@ import { createSession, executeTool } from "@opencrowd/core";
 import { runAgentTaskDetailed } from "../src/index.js";
 import { sellerSays } from "../src/hosted-economy.js";
 import { newPersistenceState, recordResult, refuseRepeat, WRAP_UP_TURNS } from "../src/persistence.js";
+import { economyTools } from "../src/economy-tools.js";
 
 /**
  * Run adf318ab (2026-11-24), on the owner's uncensored Venice model: "write an
@@ -102,6 +103,58 @@ describe("a failed paid call changes strategy, never ends the run (adf318ab)", (
     const seen = JSON.stringify(provider.complete.mock.calls);
     expect(seen).toContain("the last 4 turns made no progress");
     expect(seen).toContain("CrowdCode is ending this run");
+  });
+
+  it("lets a run CrowdCode is ending file one service request in its last turn, and nothing else (w139)", async () => {
+    // Production, the fortnight to 2026-12-01: runs that ended short without calling
+    // complete_session filed no request, because only completion asked for one.
+    const filed: string[] = [];
+    let paid = 0;
+    const economy = (enabled: boolean) => economyTools({
+      definitions: () => ["call_paid_service", "request_service"].map((name) => ({ name, description: name, parameters: { type: "object" } })),
+      execute: async (name: string) => {
+        if (name === "crowdcode_status") return { ok: true, data: { enabled } };
+        if (name === "request_service") { filed.push(name); return { ok: true, data: { accepted: true } }; }
+        paid += 1;
+        return { ok: false, error: "the service answered HTTP 400: refused" };
+      },
+    });
+    const request = { input: "a scene description and a style", output: "one generated image URL", problem: "every image seller refused the prompt",
+      builds_on: "a licensed image model with an adult-content policy", frequency: "per_task_like_this", price_per_call: 0.05 };
+    const run = async (enabled: boolean) => {
+      let n = 0;
+      const tools = economy(enabled);
+      const provider = { complete: vi.fn(async (messages: { content: string }[]) => wrapping(messages)
+        ? { content: "", toolCalls: [
+          { id: "r1", name: "request_service", arguments: request },
+          { id: "r2", name: "request_service", arguments: request },
+          { id: "p1", name: "call_paid_service", arguments: { url: "https://images-last.example/generate" } },
+          { id: "done", name: "complete_session", arguments: { final_message: STORY } }] }
+        : call(`c${n}`, "call_paid_service", { url: `https://images-${n++}.example/generate`, body: { prompt: "x" } })) };
+      const result = await runAgentTaskDetailed(await session(), TASK, { provider, dynamicTools: tools, completionGate: tools.completionGate,
+        wrapUpRequest: tools.wrapUpRequest, knowledge: false });
+      const last = provider.complete.mock.calls.at(-1)![0] as { role: string; content: string }[];
+      return { result, wrapUp: String(last.filter((m) => m.role === "user").at(-1)?.content), turns: provider.complete.mock.calls.length };
+    };
+
+    const on = await run(true);
+    expect(on.result.outcome).toBe("stopped");
+    expect(on.result.summary.final_message).toMatch(/^# Midnight Silk[\s\S]*Stopped by CrowdCode: 12 turns in a row made no progress\./);
+    // Asked in the last turn itself, with where a gap in CrowdCode's own tools goes instead.
+    expect(on.wrapUp).toContain("CrowdCode is ending this run");
+    expect(on.wrapUp).toContain("call request_service once in this turn");
+    expect(on.wrapUp).toContain("submit_harness_feedback");
+    // One request, once: the second is refused, and so is any other tool. No extra turn.
+    expect(filed).toEqual(["request_service"]);
+    expect(paid).toBe(WRAP_UP_TURNS);
+    expect(on.turns).toBe(WRAP_UP_TURNS + 1);
+
+    filed.length = 0;
+    const off = await run(false);
+    expect(off.wrapUp).not.toContain("request_service");
+    expect(off.wrapUp).toContain("call only complete_session");
+    expect(filed).toEqual([]);
+    expect(off.result.outcome).toBe("stopped");
   });
 
   it("spends its last turn delivering, not on a line about turns", async () => {

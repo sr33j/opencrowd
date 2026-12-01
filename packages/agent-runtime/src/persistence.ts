@@ -38,7 +38,7 @@ export interface PersistenceState {
   /** The streak length at which the run was last told to change strategy. */
   nudgedAt?: number;
   /** Set when CrowdCode has asked the run to deliver what it has and finish. The tools offered stay the same (so the prompt cache holds); any but complete_session is refused. */
-  wrapUp?: { reason: string; turn: number; kind: "max_turns" | "no_progress" };
+  wrapUp?: { reason: string; turn: number; kind: "max_turns" | "no_progress"; filing?: string[] };
   /** Empty endings asked about (once). */
   emptyAnswers?: number;
   /** What this run has already done, to notice it doing it again (loops.ts). */
@@ -182,12 +182,28 @@ export function wrapUpReason(state: PersistenceState): string | undefined {
   return undefined;
 }
 
-/** The last turn's instruction: the deliverable, what is blocked, and the next option. */
-export function wrapUpPrompt(reason: string): string {
-  return `CrowdCode is ending this run: ${reason} This is your last turn: call only complete_session (any other tool will not run). `
-    + "Call it now with your final answer to the owner: first, every part of the task you could do (write it out in full, not a summary of it); "
+/**
+ * The last turn's instruction: the deliverable, what is blocked, and the next
+ * option. `filing` is the one request the run may also file (economy-tools.ts
+ * WRAP_UP_REQUEST, w139), with the tools that then still run.
+ */
+export function wrapUpPrompt(reason: string, filing?: { ask: string; tools: readonly string[] }): string {
+  const only = filing
+    ? `This is your last turn: the only tools that run now are complete_session and, once each, ${filing.tools.join(" and ")}. ${filing.ask} `
+    : "This is your last turn: call only complete_session (any other tool will not run). ";
+  return `CrowdCode is ending this run: ${reason} ${only}`
+    + "Call complete_session now with your final answer to the owner: first, every part of the task you could do (write it out in full, not a summary of it); "
     + "then exactly what is still blocked and the error that blocked it; then the best next option (another service, a setting, or something the owner can do). "
     + "Do not apologise or ask to be allowed to continue.";
+}
+
+/** Whether a tool may still run in a wrap-up: complete_session, or a filing tool not yet used (taken once). */
+export function wrapUpAllows(wrapUp: NonNullable<PersistenceState["wrapUp"]>, name: string): boolean {
+  if (name === "complete_session") return true;
+  const index = wrapUp.filing?.indexOf(name) ?? -1;
+  if (index < 0) return false;
+  wrapUp.filing!.splice(index, 1);
+  return true;
 }
 
 /** The last turn of a hosted run at its turn ceiling: the handoff the run CrowdCode starts next reads first. */

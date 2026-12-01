@@ -132,7 +132,7 @@ export function createOpenCrowdRuntime(options: OpenCrowdRuntimeOptions): OpenCr
       ...(llm.kind === "typed"
         ? { llm: llm.main, subagent: llm.subagent, promptSections: llm.promptSections }
         : { provider: llm.provider, toolExecutor: llm.toolExecutor }),
-      ...(paidTools ? { dynamicTools: paidTools, completionGate: paidTools.completionGate } : {}),
+      ...(paidTools ? { dynamicTools: paidTools, completionGate: paidTools.completionGate, wrapUpRequest: paidTools.wrapUpRequest } : {}),
       ...(options.knowledge ? { knowledge: options.knowledge } : {})
     };
   }
