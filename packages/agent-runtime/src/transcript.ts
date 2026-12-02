@@ -78,6 +78,6 @@ export function transcriptWriter(session: SessionState, runId: string | undefine
 export const ARCHIVE_SEARCH = "rg -n -o '.{0,120}KEYWORD.{0,240}' context/ | tail -30";
 
 /** The system prompt's line about it. */
-export const MEMORY_PROMPT = "Your memory of this conversation: every message and tool result, word for word with the full tool output, is saved under context/ in the session directory, where run_shell starts. context/transcript/ has one JSONL file per run, and each context/<id>/ holds what a context compaction archived. "
+export const MEMORY_PROMPT = "Your memory of this conversation: every message and tool result, word for word with the full tool output, is saved under context/ in the session directory, where run_shell starts. context/transcript/ has one JSONL file per run, and each context/<id>/ holds what a context compaction archived. A context/cleared-*.jsonl file is an earlier conversation the owner cleared: it is not part of this one, so read it only when the owner asks about that conversation. "
   + "When your context is compacted you keep a summary of the work so far, placed after the request it belongs to. Before redoing a step you may already have done (installing something, listing, fetching or reading the same thing again), search your earlier work with run_shell, for example "
   + `\`${ARCHIVE_SEARCH.replace("KEYWORD", "TSK-123")}\`, and continue from what it shows.`;

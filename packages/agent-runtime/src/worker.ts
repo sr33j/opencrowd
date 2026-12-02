@@ -5,7 +5,7 @@ import { readFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import {
-  atomicWrite, containedPath, createSession, executeTool, loadSession, resolveAgentPaths, summarizeToolInput, HOSTED_ONLY_TOOL_NAMES, TOOL_NAMES,
+  atomicWrite, clearConversation, containedPath, createSession, executeTool, loadSession, saveSession, resolveAgentPaths, summarizeToolInput, HOSTED_ONLY_TOOL_NAMES, TOOL_NAMES,
   type AgentPaths, type SessionState, type ToolContext, type ToolName, type ToolResult
 } from "@opencrowd/core";
 import {
@@ -324,8 +324,9 @@ export class MachineWorker {
         session = await createSession({ workspaceRoot: this.paths.workspace, sessionId: run.sessionId,
           budgetCents: Number(cents), approvalMode: run.start.payload.approvalMode, shellEnabled: true });
       }
+      const context = await this.enterContext(session, run);
       await beginQuery(session, runId);
-      await this.emit("run.state", { sessionId: session.sessionId, state: "running" }, runId, run.commandId);
+      await this.emit("run.state", { sessionId: session.sessionId, state: "running", ...(context ? { context } : {}) }, runId, run.commandId);
       const local = this.options.toolExecutor ?? executeTool;
       // A chat-only model is given no tools of any kind (`chat-only.ts`), so
       // none of the hosted tool surfaces is even built for its run.
@@ -620,6 +621,27 @@ export class MachineWorker {
       ...(fallback ? { fallback: scrubText(fallback).slice(0, 500) } : {}) };
     await this.mutate(() => { run.knowledge = knowledge; });
     return { capabilityIndex: renderCapabilityIndex(loaded.l0, loaded.tree !== undefined), knowledge: false };
+  }
+
+  /**
+   * The conversation this run belongs to. When the host names one the session
+   * has not run under (the owner cleared it: CrowdCode's `/clear`), the
+   * session's history is set aside exactly as the CLI's `/clear` does it
+   * (`clearConversation`: archived under `context/`, `messages.jsonl` begun
+   * again), so this run starts with no earlier turns and no compaction
+   * summary. Files, the ledger and the session's settings stay. A run resumed
+   * from its own checkpoint carries its own messages and changes nothing: the
+   * next fresh start clears instead. What happened rides on the run's
+   * `running` state, where the trace shows the boundary.
+   */
+  private async enterContext(session: SessionState, run: DurableRun): Promise<{ id: string; cleared: boolean; messages: number; archivePath?: string } | undefined> {
+    const id = run.start.payload.session.context;
+    if (!id || session.context === id || run.checkpoint) return undefined;
+    // A session with no turns yet (one made for this run) has nothing to set aside, and says so.
+    const result = await clearConversation(session);
+    session.context = id;
+    await saveSession(session);
+    return { id, cleared: result.cleared, messages: result.messagesCleared, ...(result.archivePath ? { archivePath: result.archivePath } : {}) };
   }
 
   private async history(session: SessionState): Promise<LoopCheckpoint["messages"]> {

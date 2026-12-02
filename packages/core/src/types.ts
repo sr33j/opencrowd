@@ -58,6 +58,12 @@ export interface SessionState {
   models?: SessionModels;
   /** Service knowledge tree loaded for this session (version + source), for reproducibility. */
   knowledge?: SessionKnowledge;
+  /**
+   * The conversation this session's history belongs to, as the host named it
+   * (`SessionDirective.context`). A run under another one sets the history
+   * aside first (`clearConversation`).
+   */
+  context?: string;
   createdAt: string;
   updatedAt: string;
 }
