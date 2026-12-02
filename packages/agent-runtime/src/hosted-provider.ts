@@ -42,7 +42,9 @@ export function createHostedProvider(options: { socketPath: string; runId: strin
       // supervisor ignores it and answers with one JSON body, read below as before.
       const streaming = typeof context?.onTextDelta === "function";
       const body = JSON.stringify({ runId: options.runId, sessionId: options.sessionId, operationId, messages: (options.chatOnly ? chatOnlyMessages(messages) : messages).map(({ contextArchive: _archive, ...message }) => message), tools,
-        ...(streaming ? { stream: true } : {}) });
+        ...(streaming ? { stream: true } : {}),
+        // Only a turn asked again after its tool call was cut off; the gateway bounds it by the model's ceiling.
+        ...(context?.maxOutputTokens ? { maxOutputTokens: context.maxOutputTokens } : {}) });
       // Too big for the seller is a conversation to compact, not a run to end:
       // the shared loop trims and asks again rather than failing here.
       if (Buffer.byteLength(body) > MODEL_SELLER_REQUEST_MAX_BYTES)

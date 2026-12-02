@@ -26,6 +26,12 @@ export interface ContextState {
   retry?: number;
   scale?: number;
   /**
+   * This turn's output cap, where it was raised because the last turn's tool
+   * call was cut off (`raisedOutputTokens`). Checkpointed with the request,
+   * so a paused payment is replayed with the cap it was bought with.
+   */
+  outputTokens?: number;
+  /**
    * The share of the last turn's input the seller served from its prompt
    * cache. What a long history costs depends on it entirely, so the cost
    * trigger is set from what the cache actually did rather than from hope.
@@ -111,7 +117,7 @@ export async function completeWithContext(session: SessionState, messages: LlmMe
       const summarize = (history: LlmMessage[]) => summarizeForCompaction(options.provider, history, {
         signal: options.signal, hosted: options.hosted,
         ...(options.operationId ? { operationId: `${options.operationId}:summary` } : {}) });
-      const result = await compactContext(session, messages, { ...options, summarize });
+      const result = await compactContext(session, messages, { ...options, maxOutputTokens: options.state.outputTokens ?? options.maxOutputTokens, summarize });
       if (result.archivePath) await options.onCompaction?.({ ...result, archivePath: result.archivePath });
       options.state.prepared = true;
     }
@@ -121,6 +127,7 @@ export async function completeWithContext(session: SessionState, messages: LlmMe
       const request = requestMessages(messages, options.state);
       const response = await options.provider.complete(request, { signal: options.signal,
         operationId: options.operationId && `${options.operationId}${retry ? `:context:${retry}` : ""}`,
+        ...(options.state.outputTokens ? { maxOutputTokens: options.state.outputTokens } : {}),
         ...(options.onTextDelta ? { onTextDelta: options.onTextDelta } : {}) });
       const used = response.usage?.inputTokens;
       if (used && Number.isFinite(used) && used > 0) {

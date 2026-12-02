@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { capStrings, contextLimits, isOutputLimitFinishReason, FinancialStateSchema, MAX_EXTERNAL_STRING_CHARS, stripReasoning, CROWDCODE_STOP, type ActionPolicy, type FinancialState } from "@opencrowd/protocol";
+import { capStrings, centsPer1kToUsdPerMillion, contextLimits, isOutputLimitFinishReason, outputCeilingTokens, raisedOutputTokens, FinancialStateSchema, MAX_EXTERNAL_STRING_CHARS, stripReasoning, CROWDCODE_STOP, type ActionPolicy, type FinancialState } from "@opencrowd/protocol";
 import { completeWithContext, type ContextState, type ModelPrices } from "./context.js";
 import { inferenceSpent, moneyLine, newMoneyTrack, recordSpend } from "./money-line.js";
 import { moneyReader } from "./money-reads.js";
@@ -132,6 +132,8 @@ export interface LlmProvider {
     onTextDelta?: (delta: string) => void;
     /** The model's readable reasoning as it arrives, for a host that shows it. */
     onReasoningDelta?: (delta: string) => void;
+    /** This turn's output cap, where it was raised above the run's own (`raisedOutputTokens`). */
+    maxOutputTokens?: number;
   }): Promise<LlmResponse>;
 }
 
@@ -426,8 +428,9 @@ export class BudgetedLlmProvider implements LlmProvider {
     private readonly options: BudgetedLlmOptions
   ) {}
 
-  async complete(messages: LlmMessage[], context?: { signal?: AbortSignal }): Promise<LlmResponse> {
+  async complete(messages: LlmMessage[], context?: { signal?: AbortSignal; maxOutputTokens?: number }): Promise<LlmResponse> {
     context?.signal?.throwIfAborted();
+    const maxOutputTokens = context?.maxOutputTokens ?? this.options.maxOutputTokens;
     const definitions = wireToolDefinitions(this.options.tools, this.options.extraTools);
     let reservation: Reservation | undefined;
     const started = Date.now();
@@ -449,14 +452,14 @@ export class BudgetedLlmProvider implements LlmProvider {
         const model = this.options.catalog?.find(m => m.id === used.model);
         const estimate = this.session.query && model?.inputCostCentsPer1k !== undefined && model.outputCostCentsPer1k !== undefined
           ? Math.ceil(Buffer.byteLength(JSON.stringify({ messages, tools: definitions }), "utf8") * model.inputCostCentsPer1k / 1000
-            + (this.options.maxOutputTokens ?? 1024) * model.outputCostCentsPer1k / 1000)
+            + (maxOutputTokens ?? 1024) * model.outputCostCentsPer1k / 1000)
           : this.options.maxCostCentsPerCall;
         await authorize(estimate, JSON.stringify({ provider: used.provider.id, model: used.model, messages, definitions }));
       }
       return used.provider.complete({
         model: used.model, messages, tools: definitions, authorizePayment: authorize,
         promptCacheKey: this.options.promptCacheKey, onTextDelta: this.options.onTextDelta,
-        maxOutputTokens: this.options.maxOutputTokens, signal: context?.signal
+        maxOutputTokens, signal: context?.signal
       });
     };
     try {
@@ -813,6 +816,13 @@ export interface AgentRunOptions {
   contextWindowTokens?: number;
   maxOutputTokens?: number;
   /**
+   * The largest output cap a turn whose tool call was cut off may be asked
+   * again with (`outputCeilingTokens`). A host sets it from its catalogue;
+   * without it, a local run derives it from its model's, and a turn is never
+   * raised for a model whose output price or maximum is unknown.
+   */
+  maxOutputCeilingTokens?: number;
+  /**
    * What the seller charges per million input tokens, cached and not. With it,
    * compaction also triggers on what a turn costs rather than only on how much
    * of the window it fills — a chat inside a million-token window can cost
@@ -972,6 +982,9 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
   const declaredToolNames = new Set(options.chatOnly ? [] : options.declaredTools?.definitions.map((tool) => tool.name) ?? []);
   const model = options.llm?.catalog?.find((m) => m.id === options.llm?.model);
   const limits = contextLimits(options.contextWindowTokens ?? model?.contextWindowTokens, options.maxOutputTokens ?? model?.maxOutputTokens);
+  const outputCeiling = options.maxOutputCeilingTokens ?? (model
+    ? outputCeilingTokens(model.contextWindowTokens, model.maxOutputTokens, centsPer1kToUsdPerMillion(model.outputCostCentsPer1k))
+    : undefined);
   const contextState: ContextState = { ...options.resume?.context };
   const provider = options.provider ?? (options.llm
     ? new BudgetedLlmProvider(session, options.llm.provider, {
@@ -1340,6 +1353,25 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     // A chat-only run executes nothing: a seller that answers with a tool call
     // anyway gets its words delivered and its call dropped.
     if (options.chatOnly && response.toolCalls.length) response = { ...response, toolCalls: [] };
+    // A tool call cut off by the output cap cannot run, and asked to make it
+    // shorter a model writing a whole file has nowhere to go: the owner's
+    // chief of staff hit the cap four turns in a row writing a service's
+    // index.js and was stopped (w141). So the turn is asked again whole, with
+    // four times the cap, up to the model's ceiling; only a turn that needs
+    // the larger cap pays for it. Prose cut off is continued as before.
+    const cutOff = isOutputLimitFinishReason(response.finishReason);
+    const turnCap = contextState.outputTokens ?? limits.outputTokens;
+    const raisedCap = cutOff && !options.chatOnly && (response.toolCalls.length > 0 || !response.content.trim())
+      ? raisedOutputTokens(turnCap, outputCeiling) : turnCap;
+    if (raisedCap > turnCap) {
+      await checkpoint(turn, response, completedTools);
+      // Set after the checkpoint, so a resumed run replaying this response raises the cap exactly once.
+      contextState.outputTokens = raisedCap;
+      options.onProgress?.({ type: "calling_llm", message: `The model's tool call was cut off at ${turnCap.toLocaleString("en-US")} output tokens; asking again with ${raisedCap.toLocaleString("en-US")}` });
+      continue;
+    }
+    // The next turn that is not cut off goes back to the ordinary cap.
+    if (!cutOff) contextState.outputTokens = undefined;
     if (!restored?.response && (response.content || response.toolCalls.length > 0)) {
       // Tool calls cut off by the provider's output limit are incomplete and
       // must never execute. Preserve only the partial prose for continuation.

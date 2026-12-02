@@ -503,6 +503,7 @@ export class MachineWorker {
         ...(!chatOnly && run.start.payload.instructions?.length ? { instructions: run.start.payload.instructions } : {}),
         contextWindowTokens: run.start.payload.modelPolicy.contextWindowTokens,
         maxOutputTokens: run.start.payload.modelPolicy.maxOutputTokens,
+        maxOutputCeilingTokens: run.start.payload.modelPolicy.maxOutputCeilingTokens,
         prices: {
           inputPriceUsdPerMillion: run.start.payload.modelPolicy.inputPriceUsdPerMillion,
           cachedInputPriceUsdPerMillion: run.start.payload.modelPolicy.cachedInputPriceUsdPerMillion,
