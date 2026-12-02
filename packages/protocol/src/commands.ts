@@ -14,9 +14,18 @@ const commandBase = {
   emittedAt: TimestampSchema
 };
 
+/**
+ * `context` names the conversation the run belongs to inside its session. The
+ * host changes it when the owner clears the conversation (CrowdCode's
+ * `/clear`): a run whose session last ran under another context starts with
+ * no earlier turns, and the earlier transcript is set aside, not deleted. The
+ * session's files stay where they are. Absent, the session's history carries
+ * on as it always has.
+ */
+const ContextIdSchema = IdSchema.optional();
 export const SessionDirectiveSchema = z.discriminatedUnion("kind", [
-  z.looseObject({ kind: z.literal("existing"), sessionId: IdSchema }),
-  z.looseObject({ kind: z.literal("create"), sessionId: IdSchema.optional() })
+  z.looseObject({ kind: z.literal("existing"), sessionId: IdSchema, context: ContextIdSchema }),
+  z.looseObject({ kind: z.literal("create"), sessionId: IdSchema.optional(), context: ContextIdSchema })
 ]);
 export type SessionDirective = z.infer<typeof SessionDirectiveSchema>;
 
