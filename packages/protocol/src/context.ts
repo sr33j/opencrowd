@@ -123,6 +123,49 @@ export function contextLimits(window?: number, maxOutput?: number, requestedOutp
 }
 
 /**
+ * What a turn's output may cost at most, in US dollars at the model's list
+ * output price, when the turn is asked again with a larger output cap.
+ *
+ * Every turn asks for `contextLimits`' 4,096 tokens, and that is enough for
+ * nearly all of them. A turn that writes a whole file in one tool call is not
+ * one of them: its call is cut off at 4,096 tokens, a cut-off call cannot run,
+ * and on 2026-12-01 an owner's chief of staff, writing a service's `index.js`,
+ * was stopped four times in one night for hitting the limit four turns in a
+ * row (w141). Such a turn is asked again whole with four times the cap
+ * (`raisedOutputTokens`), up to this ceiling. The cap is not raised for every
+ * turn because it is what a seller reserves and, on BlockRun, half of what it
+ * charges whatever is written: a 65,536-token cap on every turn would cost each
+ * ordinary turn many times what it does.
+ *
+ * Fifty cents is 33,000 tokens of `google/gemini-4-neon` at $15 a million, a
+ * file of some 100 KB; the cheap models reach their catalogue's limit first.
+ */
+export const OUTPUT_RETRY_COST_BUDGET_USD = 0.5;
+
+/**
+ * The largest output cap one turn may be asked with: the model's own maximum,
+ * an eighth of its window (as `contextLimits`), and what
+ * `OUTPUT_RETRY_COST_BUDGET_USD` buys at its output price. Never below the
+ * ordinary cap; a model whose output price is unknown is never raised.
+ */
+export function outputCeilingTokens(window?: number, maxOutput?: number, outputPriceUsdPerMillion?: number): number {
+  const base = contextLimits(window, maxOutput).outputTokens;
+  if (typeof outputPriceUsdPerMillion !== "number" || !Number.isFinite(outputPriceUsdPerMillion) || outputPriceUsdPerMillion <= 0
+    || !maxOutput || !Number.isFinite(maxOutput) || maxOutput <= 0) return base;
+  const affordable = Math.floor((OUTPUT_RETRY_COST_BUDGET_USD / outputPriceUsdPerMillion) * 1_000_000);
+  return Math.max(base, contextLimits(window, maxOutput, Math.min(affordable, maxOutput)).outputTokens);
+}
+
+/**
+ * The cap a turn cut off at `current` tokens is asked again with: four times
+ * as much, up to `ceiling`. Equal to `current` when it cannot grow.
+ */
+export function raisedOutputTokens(current: number, ceiling: number | undefined): number {
+  if (!ceiling || !Number.isFinite(ceiling) || ceiling <= current) return current;
+  return Math.min(ceiling, current * 4);
+}
+
+/**
  * What one turn's input may cost before the run starts summarising its older
  * history away, in US dollars.
  *

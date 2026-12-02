@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it } from "vitest";
-import { createSession, readLedger } from "../../core/src/index.js";
+import { createSession, readArtifact, readLedger } from "../../core/src/index.js";
 import { VeniceError } from "venice-x402-client";
 import {
   BlockRunProvider,
@@ -1320,6 +1320,56 @@ describe("completion gating", () => {
     expect(result.summary.final_message).toBe("The first half ends mid-sentence.");
     expect(seen).toHaveLength(2);
     expect(persisted.some((message) => message.role === "user" && message.content.includes("output limit"))).toBe(true);
+  });
+
+  it("asks a turn whose tool call was cut off again whole with a larger cap, and the file is written (w141)", async () => {
+    const root = await tempRoot();
+    const session = await createSession({ workspaceRoot: root, budgetCents: 50, approvalMode: "auto" });
+    // A service's index.js of some 9,000 tokens: more than the 4,096 every turn asks for.
+    const source = Array.from({ length: 450 }, (_, i) => `export const quote${i} = (symbol) => fetchQuote(symbol, ${i});`).join("\n");
+    const needed = Math.ceil(source.length / 3);
+    expect(needed).toBeGreaterThan(6_000);
+    const caps: Array<number | undefined> = [];
+    const provider: LlmProvider = {
+      async complete(_messages, context): Promise<LlmResponse> {
+        caps.push(context?.maxOutputTokens);
+        const cap = context?.maxOutputTokens ?? 4096;
+        if (caps.length === 1 || caps.length === 2 && cap < needed)
+          // The seller stops mid-argument; what it sends of the call cannot run.
+          return { content: "", toolCalls: [{ id: `cut${caps.length}`, name: "save_file", arguments: { path: "index.js" }, invalidArguments: source.slice(0, cap * 3) }], finishReason: "length" };
+        if (caps.length === 2) return { content: "", toolCalls: [{ id: "whole", name: "save_file", arguments: { path: "index.js", content: source } }] };
+        return { content: "", toolCalls: [{ id: "done", name: "complete_session", arguments: { final_message: "Wrote index.js." } }] };
+      }
+    };
+
+    const result = await runAgentTaskDetailed(session, "write the service's index.js in one go", {
+      provider, contextWindowTokens: 1_048_576, maxOutputTokens: 4096, maxOutputCeilingTokens: 33_333
+    });
+
+    expect(result.outcome).toBe("completed");
+    expect(await readArtifact(session, "index.js")).toBe(source);
+    // Raised for the one turn that needed it, and back to the run's own cap after.
+    expect(caps).toEqual([undefined, 16_384, undefined]);
+  });
+
+  it("raises a cut-off tool call's cap only up to the model's ceiling, then continues as before", async () => {
+    const root = await tempRoot();
+    const session = await createSession({ workspaceRoot: root, budgetCents: 50, approvalMode: "auto" });
+    const caps: Array<number | undefined> = [];
+    const provider: LlmProvider = {
+      async complete(_messages, context): Promise<LlmResponse> {
+        caps.push(context?.maxOutputTokens);
+        return { content: "", toolCalls: [{ id: `cut${caps.length}`, name: "save_file", arguments: { path: "big.txt" } }], finishReason: "length" };
+      }
+    };
+
+    const result = await runAgentTaskDetailed(session, "write an endless file", {
+      provider, contextWindowTokens: 1_048_576, maxOutputTokens: 4096, maxOutputCeilingTokens: 20_000
+    });
+
+    expect(result.outcome).toBe("stopped");
+    // 4,096, then 16,384, then the ceiling, and three continuations there: bounded.
+    expect(caps).toEqual([undefined, 16_384, 20_000, 20_000, 20_000, 20_000]);
   });
 
   it("continues a cut-off answer three times, then delivers it as far as it got", async () => {

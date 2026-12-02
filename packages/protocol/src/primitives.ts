@@ -51,6 +51,11 @@ export const ModelPolicySchema = z.looseObject({
   contextWindowTokens: z.int().min(1024).max(4_000_000).optional(),
   maxOutputTokens: z.int().positive().optional(),
   /**
+   * The largest output cap a turn may be asked again with when a tool call is
+   * cut off at `maxOutputTokens` (`outputCeilingTokens`). Absent: never raised.
+   */
+  maxOutputCeilingTokens: z.int().positive().optional(),
+  /**
    * What this model's input costs the agent, in USD per million tokens, and
    * what a token the seller serves from its prompt cache costs instead. The
    * run compacts on price as well as on window size, so a chat inside a
