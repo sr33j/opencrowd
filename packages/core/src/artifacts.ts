@@ -30,6 +30,24 @@ export async function readArtifact(state: SessionState, path: string): Promise<s
   return readFile(await safeArtifactPath(state, path), "utf8");
 }
 
+/** How far into a file `read_file` looks for a NUL byte, as git does to call a file binary. */
+const BINARY_SNIFF_BYTES = 8000;
+
+/**
+ * What `read_file` returns: a text file's content, or, for a binary one (a
+ * NUL byte near its start), its size and where run_shell reaches it. A
+ * `.tgz` read as text was thousands of tokens of noise to the model and NUL
+ * characters to the run's event log (w141).
+ */
+export async function readArtifactForModel(state: SessionState, path: string):
+  Promise<{ content: string } | { binary: true; path: string; bytes: number; shell_path: string; note: string }> {
+  const bytes = await readFile(await safeArtifactPath(state, path));
+  if (!bytes.subarray(0, BINARY_SNIFF_BYTES).includes(0)) return { content: bytes.toString("utf8") };
+  const shellPath = `artifacts/${path.replace(/^\/+/, "")}`;
+  return { binary: true, path, bytes: bytes.length, shell_path: shellPath,
+    note: `Binary file, ${bytes.length} bytes: read_file returns text only. Inspect it with run_shell at ${shellPath} (for example file, tar -tzf, unzip -l or xxd | head).` };
+}
+
 /** Whether a path names a folder in this chat's artifacts (read_file lists one). */
 export async function isArtifactDirectory(state: SessionState, path: string): Promise<boolean> {
   try { return (await stat(await safeArtifactPath(state, path))).isDirectory(); } catch { return false; }

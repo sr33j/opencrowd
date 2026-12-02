@@ -242,6 +242,22 @@ describe("artifacts", () => {
     await expect(executeTool("read_file", { path: "site/index.html", scope: "chat" }, { session: current })).resolves.toMatchObject({ ok: true, data: { content: "<h1>hi</h1>" } });
     await expect(executeTool("read_file", { path: "site/index.html", scope: "all" }, { session: current })).resolves.toMatchObject({ ok: true, data: { content: "<h1>hi</h1>" } });
   });
+
+  it("answers read_file on a binary file with its size and the shell path that reaches it, not its bytes (w141)", async () => {
+    // A .tgz read as text sent NUL characters into the run's events, which
+    // CrowdCode's database refused, and the read's result was lost.
+    const session = await createSession({ workspaceRoot: await tempRoot(), shellEnabled: true });
+    const tgz = Uint8Array.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xed, 0xc1]);
+    await saveArtifact(session, "uploads/incident-bundle.tgz", tgz);
+    const read = await executeTool("read_file", { path: "uploads/incident-bundle.tgz" }, { session });
+    expect(read).toMatchObject({ ok: true, data: { binary: true, bytes: 12, shell_path: "artifacts/uploads/incident-bundle.tgz" } });
+    expect(JSON.stringify(read)).not.toContain("\\u0000");
+    // The path it names is the one run_shell reads the same bytes from.
+    expect((await runShell(session, "wc -c < artifacts/uploads/incident-bundle.tgz")).stdout.trim()).toBe("12");
+    // Text, UTF-8 included, still comes back as text.
+    await saveArtifact(session, "notes.md", "caf\u00e9 \u2014 ok");
+    await expect(executeTool("read_file", { path: "notes.md" }, { session })).resolves.toMatchObject({ ok: true, data: { content: "caf\u00e9 \u2014 ok" } });
+  });
 });
 
 describe("shell policy", () => {
