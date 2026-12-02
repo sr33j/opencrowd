@@ -1,5 +1,5 @@
 import { budgetStatus, createSession } from "./session.js";
-import { isArtifactDirectory, listArtifacts, listOtherChatArtifacts, readArtifact, saveArtifact } from "./artifacts.js";
+import { isArtifactDirectory, listArtifacts, listOtherChatArtifacts, readArtifactForModel, saveArtifact } from "./artifacts.js";
 import { readLedger, appendLedgerEntry } from "./ledger.js";
 import { maxShellTimeoutMs, runShell } from "./shell.js";
 import { recordLocalHarnessFeedback } from "./harness-feedback.js";
@@ -47,13 +47,13 @@ export async function executeTool(name: ToolName, args: Record<string, unknown>,
         // on every retry until the run was stopped (SRI-213).
         if (args.scope !== undefined) {
           try {
-            return ok({ content: await readArtifact(context.session, path) });
+            return ok(await readArtifactForModel(context.session, path));
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
             return await listing(path, args.scope);
           }
         }
-        return ok({ content: await readArtifact(context.session, path) });
+        return ok(await readArtifactForModel(context.session, path));
       }
       case "list_files":
         return await listing(optionalString(args.prefix, "prefix") ?? "", args.scope);
