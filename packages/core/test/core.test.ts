@@ -578,7 +578,11 @@ describe("large outputs and shell ergonomics (w152)", () => {
     expect(await readFile(join(session.artifactsDir, "job.txt"), "utf8")).toBe("finished\n");
     expect(await readFile(join(session.sessionDir, (finished.data as { log_file: string }).log_file), "utf8")).toBe("begun\ndone\n");
 
+    // A job holds nothing up, so it may run past the foreground maximum (w152, run 1be2660a).
     const long = await executeTool("run_shell", { command: "sleep 30", background: true }, { session });
+    expect((long.data as { timeout_ms: number }).timeout_ms).toBe(SHELL_TIMEOUT_CEILING_MS);
+    const asked = await executeTool("run_shell", { command: "true", background: true, timeout_ms: maxShellTimeoutMs() + 60_000 }, { session });
+    expect(asked).toMatchObject({ ok: true, data: { timeout_ms: maxShellTimeoutMs() + 60_000 } });
     const id = (long.data as { job_id: string }).job_id;
     expect((await executeTool("run_shell", { job_id: id }, { session })).data).toMatchObject({ state: "running" });
     expect((await executeTool("run_shell", { job_id: id, stop: true }, { session })).data).toMatchObject({ state: "stopped" });
