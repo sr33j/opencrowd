@@ -455,10 +455,9 @@ describe("shell policy", () => {
       cwd: session.artifactsDir,
       exit_code: 0
     });
-    await expect(runShell(session, "pwd", "missing-dir", 1000)).resolves.toMatchObject({
-      cwd: join(session.sessionDir, "missing-dir"),
-      exit_code: null
-    });
+    // A folder that does not exist is said plainly, with what to do (w152).
+    const missing = await executeTool("run_shell", { command: "pwd", cwd: "missing-dir" }, { session });
+    expect(missing).toMatchObject({ ok: false, error: expect.stringMatching(/missing-dir does not exist.*mkdir -p/) });
   });
 
   it("writes a relative artifacts/ path from the default cwd into the published artifacts directory", async () => {
@@ -514,6 +513,119 @@ function addressPort(server: ReturnType<typeof createServer>): number {
   }
   return address.port;
 }
+
+describe("large outputs and shell ergonomics (w152)", () => {
+  it("keeps a command's whole output in a file when it is longer than the result carries", async () => {
+    // On 2026-11-25 a `sed -n` of a 100 kB chunk came back cut at 64 kB in the
+    // shell and 6,000 characters for the model, and the rest was nowhere.
+    const session = await createSession({ workspaceRoot: await tempRoot(), shellEnabled: true });
+    const result = await executeTool("run_shell", { command: "seq 1 40000; echo LAST-LINE" }, { session });
+    expect(result.ok).toBe(true);
+    const data = result.data as { stdout: string; stdout_file: string; stdout_bytes: number };
+    const whole = Array.from({ length: 40000 }, (_, i) => `${i + 1}\n`).join("") + "LAST-LINE\n";
+    expect(data.stdout_bytes).toBe(Buffer.byteLength(whole));
+    expect(data.stdout.length).toBeLessThan(70_000);
+    expect(data.stdout).toContain(data.stdout_file);
+    // Its head and its tail, though one pipe read is larger than the whole cap.
+    expect(data.stdout.startsWith("1\n2\n3\n")).toBe(true);
+    expect(data.stdout.trimEnd().endsWith("LAST-LINE")).toBe(true);
+    expect(await readFile(join(session.sessionDir, data.stdout_file), "utf8")).toBe(whole);
+    // read_file reaches it in windows, by line.
+    const window = await executeTool("read_file", { path: data.stdout_file, offset: 39999, limit: 5 }, { session });
+    expect(window.data).toMatchObject({ content: "39999\n40000\nLAST-LINE", lines: "39999-40001", total_lines: 40001 });
+  });
+
+  it("runs a multi-line script, heredoc and pipeline exactly as written", async () => {
+    const session = await createSession({ workspaceRoot: await tempRoot(), shellEnabled: true });
+    const command = [
+      "cat > artifacts/data.csv <<'EOF'",
+      "name,score",
+      "ada,3",
+      "bob,5",
+      "EOF",
+      "tail -n +2 artifacts/data.csv \\",
+      "  | cut -d, -f2 \\",
+      "  | awk '{ sum += $1 } END { print sum }'",
+      "for word in one two; do",
+      "  printf '%s\\n' \"$word\"",
+      "done"
+    ].join("\n");
+    const result = await executeTool("run_shell", { command }, { session });
+    expect(result).toMatchObject({ ok: true, data: { exit_code: 0, stdout: "8\none\ntwo\n" } });
+    expect(await readFile(join(session.artifactsDir, "data.csv"), "utf8")).toBe("name,score\nada,3\nbob,5\n");
+  });
+
+  it("gives a command two minutes unless it asks otherwise, and says a timeout may have left complete files", { timeout: 30_000 }, async () => {
+    // A chart command that took over 10 s on its first matplotlib import
+    // wrote a valid PNG and was reported only as "timed out".
+    const session = await createSession({ workspaceRoot: await tempRoot(), shellEnabled: true });
+    const slow = await executeTool("run_shell", { command: "sleep 11; echo rendered > artifacts/chart.txt; echo ok" }, { session });
+    expect(slow).toMatchObject({ ok: true, data: { exit_code: 0, timed_out: false, stdout: "ok\n" } });
+    const stopped = await executeTool("run_shell", { command: "echo partial > artifacts/out.txt; sleep 5", timeout_ms: 500 }, { session });
+    expect(stopped).toMatchObject({ ok: false, data: { timed_out: true } });
+    expect(stopped.error).toMatch(/files it wrote may already be complete/);
+    expect(stopped.error).toMatch(/background: true/);
+  });
+
+  it("runs a long job in the background, reports on it, waits for it and stops it", async () => {
+    const session = await createSession({ workspaceRoot: await tempRoot(), shellEnabled: true });
+    const started = await executeTool("run_shell", { command: "echo begun; sleep 1; echo finished > artifacts/job.txt; echo done", background: true }, { session });
+    expect(started).toMatchObject({ ok: true, data: { state: "running", job_id: expect.stringMatching(/^job-/) } });
+    const job = (started.data as { job_id: string; log_file: string }).job_id;
+    const finished = await executeTool("run_shell", { job_id: job, wait_ms: 10_000 }, { session });
+    expect(finished).toMatchObject({ ok: true, data: { state: "exited", exit_code: 0, output_tail: "begun\ndone\n" } });
+    expect(await readFile(join(session.artifactsDir, "job.txt"), "utf8")).toBe("finished\n");
+    expect(await readFile(join(session.sessionDir, (finished.data as { log_file: string }).log_file), "utf8")).toBe("begun\ndone\n");
+
+    const long = await executeTool("run_shell", { command: "sleep 30", background: true }, { session });
+    const id = (long.data as { job_id: string }).job_id;
+    expect((await executeTool("run_shell", { job_id: id }, { session })).data).toMatchObject({ state: "running" });
+    expect((await executeTool("run_shell", { job_id: id, stop: true }, { session })).data).toMatchObject({ state: "stopped" });
+    expect(await executeTool("run_shell", { job_id: "job-00000000" }, { session })).toMatchObject({ ok: false, error: expect.stringContaining("no background job") });
+    // A job whose shell has exited is finished, though a child it left behind still holds the pipes.
+    await writeFile(join(session.sessionDir, "holder.js"), "setTimeout(() => {}, 20000);\n");
+    const held = await executeTool("run_shell", { command: `"${process.execPath}" holder.js & echo started`, background: true }, { session });
+    const heldId = (held.data as { job_id: string }).job_id;
+    expect((await executeTool("run_shell", { job_id: heldId, wait_ms: 5_000 }, { session })).data).toMatchObject({ state: "exited", exit_code: 0 });
+  });
+
+  it("says where the workspace is when cwd is outside it, and lets a command cd within it", async () => {
+    // On 2026-12-02 a model passed cwd "/home/tester" and was told only
+    // "shell cwd must stay inside the workspace".
+    const root = await tempRoot();
+    const session = await createSession({ workspaceRoot: root, shellEnabled: true });
+    const outside = await executeTool("run_shell", { command: "pwd", cwd: "/home/tester" }, { session });
+    expect(outside).toMatchObject({ ok: false });
+    expect(outside.error).toContain(session.sessionDir);
+    expect(outside.error).toContain("Leave cwd out");
+    await mkdir(join(session.artifactsDir, "site"), { recursive: true });
+    const inside = await executeTool("run_shell", { command: "cd artifacts/site && pwd" }, { session });
+    expect((inside.data as { stdout: string }).stdout.trim()).toBe(join(session.artifactsDir, "site"));
+    const absolute = await executeTool("run_shell", { command: "pwd", cwd: session.artifactsDir }, { session });
+    expect((absolute.data as { stdout: string }).stdout.trim()).toBe(session.artifactsDir);
+  });
+
+  it("writes a large file in parts with save_file append", async () => {
+    // On 2026-12-02 an agent tried twelve times to write a whole file in one
+    // save_file call, each cut off at its output cap.
+    const session = await createSession({ workspaceRoot: await tempRoot(), shellEnabled: true });
+    const part = (n: number) => `// part ${n}\n${"x".repeat(20_000)}\n`;
+    const first = await executeTool("save_file", { path: "service/index.js", content: part(1) }, { session });
+    expect(first.ok).toBe(true);
+    for (const n of [2, 3]) {
+      const next = await executeTool("save_file", { path: "service/index.js", content: part(n), append: true }, { session });
+      expect(next).toMatchObject({ ok: true, data: { created: false, appended_bytes: part(n).length } });
+    }
+    const whole = part(1) + part(2) + part(3);
+    expect(await readFile(join(session.artifactsDir, "service/index.js"), "utf8")).toBe(whole);
+    const fresh = await executeTool("save_file", { path: "notes.md", content: "a\n", append: true }, { session });
+    expect(fresh.data).toMatchObject({ created: true, bytes: 2 });
+    // read_file shows where a long file is, and reads it by line windows.
+    const read = await executeTool("read_file", { path: "service/index.js" }, { session });
+    expect(read.data).toMatchObject({ content_file: "artifacts/service/index.js", total_lines: 6 });
+    expect((await executeTool("read_file", { path: "service/index.js", offset: 3, limit: 1 }, { session })).data).toMatchObject({ content: "// part 2", lines: "3-3" });
+  });
+});
 
 describe("ledger CSV round-trip", () => {
   // Field note 001, issue 3: a multiline Markdown `notes` cell must not

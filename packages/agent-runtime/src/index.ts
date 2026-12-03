@@ -22,6 +22,8 @@ import {
   releaseReservation,
   remainingBudgetCents,
   reserveBudget,
+  modelStringLimit,
+  spillLargeStrings,
   OPEN_CROWD_TOOLS,
   HOSTED_ONLY_TOOL_NAMES, SUBAGENT_TOOL_NAMES,
   TOOL_NAMES,
@@ -1088,7 +1090,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     systemPromptParts.push(
       "Delivering files: run_shell starts in the session directory, so a command that writes artifacts/<name> produces exactly the file save_file would write and the user receives. Treat anything you write elsewhere as scratch the user will not see. Write every deliverable under artifacts/ with its final name before you finish, and name those paths in your answer.",
       "Tooling: ffmpeg, python3 with pip and venv, node and npm are installed; the system image is read-only, but `pip install --user <package>` and `npm install` persist on this machine between runs, so install once and reuse.",
-      "Heavy toolchains: this machine's CPU, memory and disk come from the agent's compute tier, and a multi-gigabyte toolchain needs the heavy tier. Measure before installing one (`df -h \"$HOME\"`, `free -m`, `nproc`) and compare the numbers with what it needs. Install it under `$HOME`, which is where the disk is, and keep build trees there too; the session workspace is archived after every run with a 25 MB cap, so a multi-gigabyte directory inside it breaks the backup. Give a long download or compile the time it really needs through run_shell `timeout_ms` instead of accepting the 10 s default, redirect build logs to a file under `$HOME` and tail it rather than printing everything, and re-check free space between steps. `No space left on device` or an OOM kill twice means the tier is too small, not that the command was wrong: stop retrying, and tell the owner exactly which limit you hit, how much you need, and that they can switch this agent to the heavy compute tier from Machine in the agent menu (which also raises the shell timeout).",
+      "Heavy toolchains: this machine's CPU, memory and disk come from the agent's compute tier, and a multi-gigabyte toolchain needs the heavy tier. Measure before installing one (`df -h \"$HOME\"`, `free -m`, `nproc`) and compare the numbers with what it needs. Install it under `$HOME`, which is where the disk is, and keep build trees there too; the session workspace is archived after every run with a 25 MB cap, so a multi-gigabyte directory inside it breaks the backup. Give a long download or compile the time it really needs through run_shell `timeout_ms` instead of accepting the 2-minute default, or run it with `background: true` and check on it with its `job_id`; redirect build logs to a file under `$HOME` and tail it rather than printing everything, and re-check free space between steps. `No space left on device` or an OOM kill twice means the tier is too small, not that the command was wrong: stop retrying, and tell the owner exactly which limit you hit, how much you need, and that they can switch this agent to the heavy compute tier from Machine in the agent menu (which also raises the shell timeout).",
       "Scratch disk: on the heavy tier `$HOME` and `$TMPDIR` are on a temporary scratch disk (its path is also in `$OPENCROWD_SCRATCH_DIR`), which is why there is room for a toolchain at all. It is not backed up and it is deleted when the owner returns the agent to the standard tier or after a few idle days, so treat everything under it as re-creatable: pin versions, write down the install commands you used so a later run can repeat them, and never leave the only copy of something the owner needs there. Anything you want to survive goes under `artifacts/` in the session directory, which is uploaded and reaches the owner. When `$OPENCROWD_SCRATCH_DIR` is unset there is no scratch disk and `$HOME` is on the agent's own 1 GB volume, which is far too small for a toolchain.",
       "Lean 4 and Mathlib, when a task asks for machine-checked proofs: install elan into `$HOME` (`ELAN_HOME=\"$HOME/.elan\" curl -fsSL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain none`, then source `$HOME/.elan/env`), create or clone the project under `$HOME` so `lake-manifest.json` pins the toolchain, and always run `lake exe cache get` to fetch prebuilt `.olean` files before `lake build` — compiling Mathlib from source is not viable here. Expect roughly 2 GB for the toolchain, 10 GB for the Mathlib cache, several minutes for `cache get`, and a few GB of memory to elaborate one file that imports Mathlib. All of that lands on the scratch disk and will have to be fetched again in a later session; say so rather than promising the owner it is kept. Report the compiler's real output; a file containing `sorry` is not a proof.",
       "Resource recovery: before installing large ML dependencies, check available memory, disk space and Python version. A killed install or OOM is a failed approach, not the end of the task. Inspect partial installs and preserve user files, then choose a materially lighter backend or an external service within the user's budget. Verify package metadata: optional extras add dependencies and do not remove default ones; never invent an extra such as basic-pitch[tflite]. For audio-to-MIDI, prefer a verified TFLite or ONNX inference setup in an isolated venv over full TensorFlow; test on a short audio segment before processing the whole file. If no viable path remains, report the concrete blocker and useful artifacts. Do not claim success until the output has been checked."
@@ -1402,7 +1404,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
         role: "user",
         content: options.chatOnly
           ? "Your previous response hit the provider output limit. Continue the answer exactly where it stopped, without repeating what you already wrote."
-          : "Your previous response hit the provider output limit. Any tool calls in that response were discarded and did not execute. If you were calling a tool, issue a complete, shorter tool call. Otherwise continue the answer exactly where it stopped. Put only the remaining suffix in complete_session.final_message; the runtime will prepend the saved prefix. Do not repeat completed material."
+          : "Your previous response hit the provider output limit. Any tool calls in that response were discarded and did not execute. If you were calling a tool, issue a complete, shorter tool call; a file too long for one reply goes in parts, save_file without append for the first part and with append: true for each next part (at most about 20 kB each). Otherwise continue the answer exactly where it stopped. Put only the remaining suffix in complete_session.final_message; the runtime will prepend the saved prefix. Do not repeat completed material."
       };
       messages.push(nudge);
       await onMessage(nudge);
@@ -1600,7 +1602,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
         if (holding()) return deliverHeld(turn, `the housekeeping tool ${call.name} failed: ${(error as Error).message}`);
         throw error;
       }
-      result = capToolResult(result);
+      result = capToolResult(await spillToolResult(session, call.name, result));
       // A second empty answer in a row from one endpoint says to change
       // strategy, not to call it again (SRI-119). A hint only; nothing blocks.
       if (!completedTools[call.id]) {
@@ -1908,7 +1910,7 @@ async function runSubagentTask(
         outputContinuationNudges += 1;
         const nudge: LlmMessage = {
           role: "user",
-          content: "Your previous response hit the provider output limit. Any tool calls in that response were discarded and did not execute. If you were calling a tool, issue a complete, shorter tool call. Otherwise continue the answer exactly where it stopped. Put only the remaining suffix in complete_session.final_message; the runtime will prepend the saved prefix. Do not repeat completed material."
+          content: "Your previous response hit the provider output limit. Any tool calls in that response were discarded and did not execute. If you were calling a tool, issue a complete, shorter tool call; a file too long for one reply goes in parts, save_file without append for the first part and with append: true for each next part (at most about 20 kB each). Otherwise continue the answer exactly where it stopped. Put only the remaining suffix in complete_session.final_message; the runtime will prepend the saved prefix. Do not repeat completed material."
         };
         messages.push(nudge);
         await record(nudge);
@@ -1941,10 +1943,10 @@ async function runSubagentTask(
         }
         // A subagent's shell is held to the owner's standing rules too (SRI-166).
         const refused = checkAction(parentOptions.actionPolicy, subagentPolicy, call.name, callArguments);
-        const result = refused ? { ok: false, error: refused }
+        const result = capToolResult(await spillToolResult(session, call.name, refused ? { ok: false, error: refused }
           : SUBAGENT_TOOL_NAMES.includes(call.name as ToolName)
           ? await toolExecutor(call.name as ToolName, callArguments, { session, onProgress: forwardProgress, signal: parentOptions.signal })
-          : { ok: false, error: `${call.name} is not available to subagents; local tools only` };
+          : { ok: false, error: `${call.name} is not available to subagents; local tools only` }));
         forwardProgress({
           type: "tool_result",
           message: `Tool result: ${summarizeToolResult(call.name, result)}`,
@@ -2081,6 +2083,22 @@ export function capToolResult(result: ToolResult): ToolResult {
     : { ...result, data: capStrings(result.data, MAX_EXTERNAL_STRING_CHARS) as ToolResult["data"] };
 }
 
+/**
+ * A tool's long output, written whole to `context/outputs/` before anything
+ * is cut: the model is shown a head, a tail and the file's path, and reads the
+ * rest from there (w152). complete_session's result is the owner's answer and
+ * is never cut. A file that cannot be written leaves the result as it was, to
+ * be cut as before.
+ */
+export async function spillToolResult(session: SessionState, name: string, result: ToolResult): Promise<ToolResult> {
+  if (result.data === undefined || name === "complete_session") return result;
+  try {
+    return { ...result, data: (await spillLargeStrings(session, result.data, name)).data as ToolResult["data"] };
+  } catch {
+    return result;
+  }
+}
+
 function toolMessagePayload(payload: Record<string, unknown>): Record<string, unknown> {
   return truncateForModel(pruneToolPayload(payload), 12_000) as Record<string, unknown>;
 }
@@ -2133,7 +2151,7 @@ function truncateForModel(value: unknown, maxChars: number): unknown {
     return value.map((item) => truncateForModel(item, maxChars));
   }
   return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, child]) => {
-    const childLimit = key === "stdout" || key === "stderr" ? 6_000 : key === "command" ? 2_000 : maxChars;
+    const childLimit = Math.min(maxChars, modelStringLimit(key));
     return [key, truncateForModel(child, childLimit)];
   }));
 }

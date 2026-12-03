@@ -1,5 +1,5 @@
 import { HARNESS_FEEDBACK_CATEGORIES, HARNESS_FEEDBACK_LIMITS, HARNESS_FEEDBACK_SEVERITIES } from "@opencrowd/protocol";
-import { maxShellTimeoutMs } from "./shell.js";
+import { DEFAULT_SHELL_TIMEOUT_MS, maxShellTimeoutMs, SHELL_JOB_MAX_WAIT_MS } from "./shell.js";
 
 /**
  * Built-in local tool registry. Paid capability is NOT here: it comes from
@@ -98,13 +98,13 @@ function toolDescription(name: ToolName): string {
     case "get_budget_status":
       return "Inspect the current local session budget, spent amount, reserved amount, and remaining cap.";
     case "save_file":
-      return "Save content as a session artifact.";
+      return "Save content as a session artifact. One call's content has to fit in one reply, so write a file longer than about 20 kB in parts: the first call without append, then each further part with append: true, in order, each part at most about 20 kB. To make a large file from data or code, generating it with run_shell is often simpler.";
     case "read_file":
-      return "Read a session artifact. A folder path (or \"\" for all of artifacts/) lists its files instead; scope=\"all\" also lists every other chat's files. Each chat with the owner has its own artifacts/ directory, but the owner's Workspace shows every chat's files: list with scope=\"all\" before you say a file the owner mentions does not exist.";
+      return "Read a session artifact. A folder path (or \"\" for all of artifacts/) lists its files instead; scope=\"all\" also lists every other chat's files. Each chat with the owner has its own artifacts/ directory, but the owner's Workspace shows every chat's files: list with scope=\"all\" before you say a file the owner mentions does not exist. A long file is shown in part, with content_file and total_lines: read the rest with offset and limit (lines). It also reads a long tool output the runtime saved under context/outputs/ and a background job's log under context/jobs/.";
     case "list_files":
       return "List this chat's artifacts. Each chat with the owner has its own artifacts/ directory, but the owner's Workspace shows every chat's files: set scope=\"all\" to also list files from your other chats before you say a file the owner mentions does not exist.";
     case "run_shell":
-      return "Run a gated local shell command only when shell access is enabled for the session.";
+      return `Run a shell command (sh -c) in this chat's session directory. The command may span many lines (a script, a heredoc, a pipeline) and runs exactly as written. It is stopped after timeout_ms (default ${DEFAULT_SHELL_TIMEOUT_MS / 1000} s). For a job that takes longer or that you want to keep running while you do other work, set background: true: it returns a job_id at once, and run_shell {job_id, wait_ms} reports its state, exit code and the tail of its log (context/jobs/<job_id>.log), waiting up to wait_ms for it to finish; {job_id, stop: true} stops it. Background jobs end when this run ends. Output longer than the result can show is saved whole to a file under context/outputs/, and the result names it (stdout_file, output_files): read it with read_file (offset, limit), sed -n, rg or tail rather than printing it again.`;
     case "spawn_subagent":
       return "Delegate a bounded, parallelizable, low-judgment subtask (search, summarize, extract, mechanical work) to a cheap fast subagent with local tools only. Multiple spawn_subagent calls in one reply run in parallel. Give each an objective, expected output format, and clear boundaries so parallel subagents cannot conflict. Set background=true only for long tasks whose results you will collect later with check_subagents. Keep planning, paid-service decisions, and final answers in the main loop.";
     case "check_subagents":
@@ -138,12 +138,15 @@ function toolParameters(name: ToolName): JsonSchema {
     case "save_file":
       return objectSchema({
         path: stringSchema("Relative artifact path."),
-        content: stringSchema("File content to save."),
+        content: stringSchema("File content to save, or with append the next part of it."),
+        append: { type: "boolean", description: "true adds content to the end of the file (creating it if new) instead of replacing it: write a large file in parts." },
         metadata: { type: "object", additionalProperties: true }
       }, ["path", "content"]);
     case "read_file":
       return objectSchema({
-        path: stringSchema("Relative artifact path; a folder (ending in /) or \"\" lists files."),
+        path: stringSchema("Relative artifact path; a folder (ending in /) or \"\" lists files. Also context/outputs/<file> or context/jobs/<file>."),
+        offset: integerSchema("First line to read, from 1. Use with limit to read a long file in windows."),
+        limit: integerSchema("How many lines to read from offset."),
         scope: { type: "string", enum: ["chat", "all"], description: "When listing: chat (default) or all, which adds every other chat's files, each with the shell_dir to reach it from run_shell." }
       }, ["path"]);
     case "publish_site":
@@ -156,10 +159,14 @@ function toolParameters(name: ToolName): JsonSchema {
       });
     case "run_shell":
       return objectSchema({
-        command: stringSchema("Shell command."),
-        cwd: stringSchema("Working directory, relative to the session directory (the default). Relative paths in the command resolve from here, so artifacts/<name> is the same file save_file writes and the user receives."),
-        timeout_ms: integerSchema(`Timeout in milliseconds (default 10000, maximum ${maxShellTimeoutMs()}). Pass the real time a long build or download needs; the command is killed at the timeout.`)
-      }, ["command"]);
+        command: stringSchema("Shell command; several lines are fine. Required unless job_id is given."),
+        cwd: stringSchema("Working directory, relative to the session directory (the default); it must exist and be inside the workspace. Relative paths in the command resolve from here, so artifacts/<name> is the same file save_file writes and the user receives."),
+        timeout_ms: integerSchema(`Timeout in milliseconds (default ${DEFAULT_SHELL_TIMEOUT_MS}, maximum ${maxShellTimeoutMs()}; a background job's default is the maximum). Pass the real time a long build or download needs; the command is stopped at the timeout.`),
+        background: { type: "boolean", description: "true starts the command as a background job and returns its job_id at once." },
+        job_id: stringSchema("A background job's id: report its state, exit code and log tail instead of running a command."),
+        wait_ms: integerSchema(`With job_id: wait up to this long (at most ${SHELL_JOB_MAX_WAIT_MS}) for the job to finish before reporting.`),
+        stop: { type: "boolean", description: "With job_id: stop the job." }
+      });
     case "spawn_subagent":
       return objectSchema({
         task: stringSchema("Self-contained task description for the subagent."),
@@ -247,7 +254,7 @@ export function summarizeToolInput(name: string, args: Record<string, unknown>):
     Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)) as Record<string, string | string[]>;
   switch (name) {
     case "run_shell":
-      return { command: String(args.command).slice(0, 200) };
+      return pick({ command: text(args.command), job_id: text(args.job_id, 20), background: args.background === true ? "true" : undefined });
     case "save_file":
     case "read_file":
       return pick({ path: text(args.path) });

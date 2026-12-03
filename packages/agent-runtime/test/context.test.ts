@@ -378,9 +378,34 @@ it("keeps every message and the full tool output of a run in its transcript, wit
   const records = (await readFile(join(s.sessionDir, "context", "transcript", files[0]), "utf8")).trim().split("\n").map((line) => JSON.parse(line));
   expect(records.map((r) => r.role)).toEqual(["user", "assistant", "tool", "assistant", "tool"]);
   expect(records[0].content).toBe("Print the long line, then finish.");
-  // The model saw 6,000 characters of it; the transcript has all of it.
-  expect(records[2].content).not.toContain("END");
-  expect(JSON.stringify(records[2].fullResult)).toContain(`${long}END`);
+  // The model saw its head and tail and where the rest is; that file has all of it (w152).
+  expect(records[2].content.length).toBeLessThan(9000);
+  const file = /context\/outputs\/[^\s"\\]+\.txt/.exec(JSON.stringify(records[2].fullResult))?.[0];
+  expect(records[2].content).toContain(file);
+  expect(await readFile(join(s.sessionDir, file!), "utf8")).toBe(`${long}END`);
+});
+
+it("shows a long read_file as a head, a tail and its path, and never cuts the final answer (w152)", async () => {
+  const s = await session();
+  let turn = 0;
+  const answer = `${"The findings, in full. ".repeat(1500)}END-OF-ANSWER`;
+  const seen: string[] = [];
+  const result = await runAgentTaskDetailed(s, "Read the report, then answer.", { tools: ["read_file", "save_file"], provider: {
+    complete: async (messages) => {
+      const last = messages[messages.length - 1];
+      if (last?.role === "tool") seen.push(String(last.content));
+      return turn++ === 0
+        ? { content: "", toolCalls: [{ id: "w", name: "save_file", arguments: { path: "report.txt", content: `${"line\n".repeat(5000)}LAST` } }] }
+        : turn === 2 ? { content: "", toolCalls: [{ id: "r", name: "read_file", arguments: { path: "report.txt" } }] }
+        : { content: "", toolCalls: [{ id: "d", name: "complete_session", arguments: { final_message: answer } }] };
+    }
+  } });
+  // The model is told where the whole file is, and sees its end.
+  expect(seen[1]).toContain("artifacts/report.txt");
+  expect(seen[1]).toContain("LAST");
+  expect(seen[1].length).toBeLessThan(16_000);
+  expect(String(result.summary.final_message)).toContain("END-OF-ANSWER");
+  expect(String(result.summary.final_message)).not.toContain("not shown");
 });
 
 it("keeps working history when instructions and tools are most of the target (w134)", async () => {
