@@ -18,6 +18,7 @@ import {
   listArtifacts,
   loadConfig,
   openCrowdToolDefinition,
+  TOOL_NAMES,
   summarizeToolInput,
   readAgentCashSolanaAddress,
   readAgentCashWallet,
@@ -568,6 +569,10 @@ describe("vault_request's schema (w153)", () => {
     expect(headers.additionalProperties).toEqual({ type: "string" });
     // Identifier-safe names only: a seller may refuse a dashed property name.
     expect(Object.keys(headers.properties!).every((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name))).toBe(true);
+  });
+  it("keeps every tool's description within the 2,000 characters CrowdCode's gateway accepts", () => {
+    // A longer one fails every hosted model call: "tools.5.description must be at most 2000 characters".
+    for (const name of TOOL_NAMES) expect(openCrowdToolDefinition(name).description.length, name).toBeLessThanOrEqual(2000);
   });
   it("lets request_secret say where the owner gets a key", () => {
     expect(openCrowdToolDefinition("request_secret").parameters.properties).toHaveProperty("key_url.type", "string");
