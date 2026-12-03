@@ -295,7 +295,7 @@ export class HostedAgentCashAdapter implements AgentCashAdapter {
           data: decodeBody(data.body, data.content_type),
           authMode: "free",
           error: ok ? undefined : `your service answered HTTP ${status ?? "?"}`,
-          note: "This is your own service, so CrowdCode ran this call as a free owner test: nothing was paid or earned. Buyers pay the listed price as usual."
+          note: "This is your own service, so CrowdCode ran this call as a free owner test: you were not charged the service's price and it earned nothing. If the service paid an upstream through upstream_payments, that payment was real, from your wallet, within the owner's limits. Buyers pay the listed price as usual."
         };
       }
       // The seller answered and took nothing (SRI-96 follow-up): an async job
