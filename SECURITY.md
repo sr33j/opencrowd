@@ -22,7 +22,7 @@ the model asks for:
   `call_paid_service`, `review_paid_service`, `bridge_usdc`). Raw vendor
   tools are never exposed to it.
 - **The enforced purchase lifecycle** runs for every potentially paid call:
-  inspect → CrowdCode reputation pre-check → approval policy → local budget
+  quote of the real request (an inspection is optional) → CrowdCode reputation pre-check → approval policy → local budget
   reservation → AgentCash execution → outcome reconciliation → immutable
   receipt → audit entry. A review is optional and never blocks. A CrowdCode
   outage blocks new payments. Only rails CrowdCode verifies end-to-end (x402

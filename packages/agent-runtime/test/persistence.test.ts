@@ -48,7 +48,7 @@ const wrapping = (messages: { role?: string; content: string }[]) => String(mess
 const done = (message: string) => call("done", "complete_session", { final_message: message });
 
 describe("a failed paid call changes strategy, never ends the run (adf318ab)", () => {
-  it("refuses the identical repeat unsent, switches provider, and delivers the story", async () => {
+  it("refuses the identical repeat of a charged failure unsent, switches provider, and delivers the story", async () => {
     const { sent, dynamicTools } = sellers();
     const prompt = { prompt: "sensual boudoir portrait", moderation: "low" };
     const provider = { complete: vi.fn()
@@ -67,25 +67,33 @@ describe("a failed paid call changes strategy, never ends the run (adf318ab)", (
     // The seller's reason, and what to do about it, are in what the model read.
     expect(seen).toContain("Flagged: sexual");
     expect(seen).toContain("rejected by the safety system");
-    expect(seen).toContain("this exact request already failed in this run");
-    expect(seen).toContain("switch to another provider");
+    expect(seen).toContain("already paid for in this run and failed");
+    expect(seen).toContain("use another provider");
     expect(seen).not.toMatch(/Stopped after \d+ service call failures/);
   });
 
-  it("asks for an inspection before a failed, uninspected endpoint is called again, and marks it bad after three failures", () => {
+  it("lets a corrected or uncharged request through however often its endpoint failed, and refuses only re-paying an identical charged failure (w150)", () => {
     const state = newPersistenceState();
-    const failure = { ok: false, error: "the service answered HTTP 400: bad size" };
-    recordResult(state, "call_paid_service", { url: AGENT402, body: { size: "9x9" } }, failure, false);
-    expect(refuseRepeat(state, "call_paid_service", { url: AGENT402, body: { size: "1024x1024" } }, [])).toContain("has not been inspected");
-    expect(refuseRepeat(state, "call_paid_service", { url: AGENT402, body: { size: "1024x1024" } }, [`POST ${AGENT402}`])).toBeUndefined();
-    recordResult(state, "call_paid_service", { url: AGENT402, body: { size: "1" } }, failure, false);
-    recordResult(state, "call_paid_service", { url: AGENT402, body: { size: "2" } }, failure, false);
-    expect(refuseRepeat(state, "call_paid_service", { url: AGENT402, body: { size: "3" } }, [`POST ${AGENT402}`])).toContain("marked bad");
+    const unpaid = { ok: false, error: "the service answered HTTP 400: bad size", data: { outcome: "free", charged_cost_cents: 0, status: 400 } };
+    // Run 947bb814: three uncharged failures at one endpoint, then a corrected body was refused for the rest of the run.
+    for (const size of ["9x9", "1", "2", "3"]) recordResult(state, "call_paid_service", { url: AGENT402, body: { size } }, unpaid, false);
+    expect(refuseRepeat(state, "call_paid_service", { url: AGENT402, body: { size: "1024x1024" } })).toBeUndefined();
+    // Nothing was paid, so even the same request may go again.
+    expect(refuseRepeat(state, "call_paid_service", { url: AGENT402, body: { size: "9x9" } })).toBeUndefined();
+    // Charged and failed: the identical request would pay again. A changed body or ceiling is a new attempt.
+    const charged = { ok: false, error: "the paid call returned HTTP 500", data: { outcome: "paid_failure", charged_cost_cents: 3 } };
+    recordResult(state, "call_paid_service", { url: KOINELIX, body: { prompt: "a" }, max_cost_cents: 3 }, charged, false);
+    expect(refuseRepeat(state, "call_paid_service", { url: KOINELIX, body: { prompt: "a" }, max_cost_cents: 3 })).toMatch(/already paid for in this run and failed.*Nothing was sent or paid/);
+    expect(refuseRepeat(state, "call_paid_service", { url: KOINELIX, body: { prompt: "a" }, max_cost_cents: 4 })).toBeUndefined();
+    expect(refuseRepeat(state, "call_paid_service", { url: KOINELIX, body: { prompt: "b" }, max_cost_cents: 3 })).toBeUndefined();
+    // A payment whose state is unknown counts as charged.
+    recordResult(state, "call_paid_service", { url: KOINELIX, body: { prompt: "c" } }, { ok: false, error: "its payment state is unknown" }, false);
+    expect(refuseRepeat(state, "call_paid_service", { url: KOINELIX, body: { prompt: "c" } })).toBeDefined();
     // A refusal is not a new failure of the seller, and other tools may retry.
-    recordResult(state, "call_paid_service", { url: KOINELIX }, { ok: false, error: "Refused by the owner's standing rule" }, true);
-    expect(state.endpointFailures[`POST ${KOINELIX}`]).toBeUndefined();
+    recordResult(state, "call_paid_service", { url: "https://other.example/x" }, { ok: false, error: "Refused by the owner's standing rule" }, true);
+    expect(state.endpointFailures["POST https://other.example/x"]).toBeUndefined();
     recordResult(state, "run_shell", { command: "npm test" }, { ok: false, error: "exit 1" }, false);
-    expect(refuseRepeat(state, "run_shell", { command: "npm test" }, [])).toBeUndefined();
+    expect(refuseRepeat(state, "run_shell", { command: "npm test" })).toBeUndefined();
   });
 
   it("after a long streak with nothing working, tells it to change strategy, then has it deliver what it can, labelled as CrowdCode's stop", async () => {

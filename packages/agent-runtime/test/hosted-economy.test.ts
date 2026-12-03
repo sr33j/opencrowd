@@ -9,7 +9,7 @@ import { HostedAgentCashAdapter, createHostedEconomy, hostedDynamicTools, parseP
 import { createHostedProvider, readHostedFinancialState } from "../src/hosted-provider.js";
 import { HOSTED_DECLARED_TOOL_BUDGET, MODEL_MAX_TOOLS } from "@opencrowd/protocol";
 import { unresolvedHoldsNote, withHoldsNote } from "../src/unresolved-holds.js";
-import { BASE_USDC, collectTiming, jobHandle, listPurchases, MONAD_USDC, SOLANA_NETWORK, SOLANA_USDC, TEMPO_USDC } from "@opencrowd/economy";
+import { BASE_USDC, collectTiming, jobHandle, listPurchases, MONAD_USDC, OWNER_RULES_CAP_CENTS, SOLANA_NETWORK, SOLANA_USDC, TEMPO_USDC } from "@opencrowd/economy";
 import { MachineWorker } from "../src/worker.js";
 
 const discovery = vi.hoisted(() => ({ check: vi.fn(), discover: vi.fn() }));
@@ -242,7 +242,7 @@ describe("hosted economy: payment over the bridge", () => {
         amount_atomic: "10000", transaction: "0xtx", network: "eip155:8453", payer: "0xagent", pay_to: "0xpayee", attempt_id: "att_1" } }
       : { ok: true, data: { review: "submitted" } });
     const { session, gateway } = await economy(fetcher, socketPath);
-    await gateway.execute("inspect_paid_service", { url: SEARCH, method: "POST" });
+    // No inspection first (w150): the gateway quotes the real request.
     const call = await gateway.execute("call_paid_service", { url: SEARCH, method: "POST", body: { query: "opencrowd" } });
     expect(call.ok).toBe(true);
     // CrowdCode's judge reviews a hosted purchase by itself: nothing is owed.
@@ -250,7 +250,8 @@ describe("hosted economy: payment over the bridge", () => {
     expect(call.data).not.toHaveProperty("review_required");
     const pay = requests.find(r => r.name === "economy.pay")!;
     expect(pay).toMatchObject({ runId: "run-1", sessionId: "session-1", arguments: { service_id: "svc_search", url: SEARCH, method: "POST",
-      body: JSON.stringify({ query: "opencrowd" }), max_cost_cents: 1 } });
+      // No ceiling stated: the owner's spending rules decide, not a probe's price.
+      body: JSON.stringify({ query: "opencrowd" }), max_cost_cents: OWNER_RULES_CAP_CENTS } });
     expect(pay.arguments).not.toHaveProperty("crowdcode_review");
     expect(pay.arguments.purchase_request_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
     const reloaded = await loadSession(session.workspaceRoot, session.sessionId);
@@ -335,10 +336,13 @@ describe("hosted economy: payment over the bridge", () => {
     const { gateway } = await economy(fetcher, socketPath);
     await gateway.execute("inspect_paid_service", { url: WEATHER, method: "GET" });
     await gateway.execute("call_paid_service", { url: WEATHER, max_cost_cents: 5 });
-    expect(requests.find((r) => r.name === "economy.pay")?.arguments).toMatchObject({ method: "GET" });
-    // Nothing inspected for this URL: the error says it assumed POST, and how to read instead.
-    expect(await gateway.execute("call_paid_service", { url: "https://jobs.ashbyhq.com/ramp/fe280d10-4258-420a-b0bb-0dc9021bd803" }))
-      .toMatchObject({ ok: false, error: expect.stringContaining("no method was given, so this assumed POST; pass method GET to read a page") });
+    // A stated ceiling is passed as it is; a price at it is paid (the gateway refuses only above it).
+    expect(requests.find((r) => r.name === "economy.pay")?.arguments).toMatchObject({ method: "GET", max_cost_cents: 5 });
+    // The same endpoint with another query string or a trailing slash is the inspected one (w150).
+    await gateway.execute("call_paid_service", { url: `${WEATHER}/?city=Paris`, max_cost_cents: 5 });
+    const pays = requests.filter((r) => r.name === "economy.pay");
+    expect(pays).toHaveLength(2);
+    expect(pays[1].arguments).toMatchObject({ method: "GET", url: `${WEATHER}/?city=Paris` });
   });
 
   it("refuses a POST to an endpoint that made no payment offer: an ordinary website is not a paid service (SRI-166)", async () => {
@@ -440,7 +444,7 @@ describe("hosted economy: payment over the bridge", () => {
     await gateway.execute("inspect_paid_service", { url: SEARCH, method: "POST" });
     const submit = await gateway.execute("call_paid_service", { url: SEARCH, method: "POST", body: { prompt: "a cat" }, max_cost_cents: 26 });
     const collect = (submit.data as any).collect;
-    expect(collect).toMatchObject({ method: "GET", inspected: true, url: new URL(poll, SEARCH).href, job: jobHandle(new URL(poll, SEARCH).href) });
+    expect(collect).toMatchObject({ method: "GET", url: new URL(poll, SEARCH).href, job: jobHandle(new URL(poll, SEARCH).href) });
     expect(collect.job).toMatch(/^job:[0-9a-f]{12}$/);
     // No inspect_paid_service for the collect URL, and no 1,700 characters to copy: the run passes the handle.
     expect(await gateway.execute("call_paid_service", { url: "job:000000000000" })).toMatchObject({ ok: false, error: expect.stringContaining("is not a job this conversation started") });

@@ -14,11 +14,14 @@ import type { LoopState } from "./loops.js";
  * Nothing here ends a run on a count of failures. A failure changes what the
  * run is told and what it may send again:
  *
- *  - an exact repeat of a paid call that failed is refused before it is sent
- *    (it would fail the same way, and may charge again);
- *  - an endpoint that failed and was never inspected must be inspected before
- *    it is called again, so a bad request is fixed from the schema;
- *  - an endpoint that failed three times is marked bad for the rest of the run;
+ *  - an exact repeat of a paid call that was charged and still failed is
+ *    refused before it is sent: it would pay again for the same thing. A call
+ *    that failed without being charged may be sent again as it is, and any
+ *    change (body, URL, method, price ceiling) is a new attempt (w150: the
+ *    per-run endpoint blacklist and the inspect-after-failure rule refused
+ *    corrected requests, and blocked a retry whose only change was a higher
+ *    ceiling). Paying twice for one unresolved purchase is refused by the
+ *    hosted gateway itself (SRI-96);
  *  - every failure carries a strategy: read the seller's answer, fix the
  *    request or switch provider, and deliver what does not need it.
  *
@@ -29,7 +32,7 @@ import type { LoopState } from "./loops.js";
 
 /** Kept across checkpoints, so a paused and resumed run remembers what failed. */
 export interface PersistenceState {
-  /** Calls that failed, by fingerprint, with their error: exact repeats are refused. */
+  /** Paid calls that were charged (or may have been) and failed, by fingerprint, with their error: exact repeats are refused. */
   failedCalls: Record<string, string>;
   /** Paid endpoints ("METHOD url") that failed in this run. */
   endpointFailures: Record<string, { count: number; lastError: string }>;
@@ -57,8 +60,6 @@ export const newPersistenceState = (): PersistenceState => ({ failedCalls: {}, e
  */
 export const MAX_TURNS = 1000;
 
-/** Failures at one endpoint before it is marked bad for the rest of the run. */
-export const BAD_ENDPOINT_FAILURES = 3;
 /** Fruitless turns in a row before the run is told to change strategy (again every few turns after). */
 export const STRATEGY_NUDGE_TURNS = 4;
 /** Fruitless turns in a row before CrowdCode asks for the deliverable and ends the run. */
@@ -82,11 +83,12 @@ const normalBody = (body: unknown) => {
   try { return JSON.parse(body); } catch { return body.trim(); }
 };
 
-/** What makes two calls the same request: for a paid call its method, full URL, body and headers; else all arguments. */
+/** What makes two calls the same request: for a paid call its method, full URL, body, headers and price ceiling; else all arguments. */
 export function callFingerprint(name: string, args: Record<string, unknown>): string {
   if (name === "call_paid_service" || name === "read_service") {
     const method = String(args.method ?? (name === "call_paid_service" ? "POST" : "GET")).toUpperCase();
-    return `${name} ${method} ${String(args.url ?? "").trim()} ${stable(normalBody(args.body))} ${stable(args.headers ?? null)}`;
+    const cap = name === "call_paid_service" && args.max_cost_cents !== undefined ? ` cap=${stable(args.max_cost_cents)}` : "";
+    return `${name} ${method} ${String(args.url ?? "").trim()} ${stable(normalBody(args.body))} ${stable(args.headers ?? null)}${cap}`;
   }
   const { max_cost_cents: _cap, purpose: _purpose, ...rest } = args;
   return `${name} ${stable(rest)}`;
@@ -96,29 +98,24 @@ const short = (text: string, max = 300) => (text.length > max ? `${text.slice(0,
 
 /**
  * The refusal for a call this run must not send again, or undefined to let it
- * run. Paid calls only: their failures are deterministic often enough, and
- * cost money often enough, that the same request a second time is never the
- * next step. Other tools fail for reasons a retry can clear (a timeout, a
- * file another step is still writing), so they run again: a long streak of
- * failures is caught by the fruitless-turn count instead.
+ * run: the exact paid request that was already charged, or may have been, and
+ * failed. Anything else runs, however often its endpoint failed: a corrected
+ * body is how a run recovers, and a long streak of failures is caught by the
+ * fruitless-turn count and the loop check instead.
  */
-export function refuseRepeat(state: PersistenceState, name: string, args: Record<string, unknown>, inspected: readonly string[]): string | undefined {
+export function refuseRepeat(state: PersistenceState, name: string, args: Record<string, unknown>): string | undefined {
   if (name !== "call_paid_service") return undefined;
   const previous = state.failedCalls[callFingerprint(name, args)];
-  if (previous !== undefined)
-    return `Not sent: this exact request already failed in this run (${short(previous, 240)}). Sending it again unchanged would fail the same way and may charge again. `
-      + "Change something first: fix the request from the seller's answer (inspect_paid_service shows its schema), use another provider (find_paid_service, browse_services), or do this part another way. "
-      + "Meanwhile, deliver every part of the task that does not need this call.";
-  const key = endpointKey(args.url, args.method);
-  const failures = key ? state.endpointFailures[key] : undefined;
-  if (!key || !failures) return undefined;
-  if (failures.count >= BAD_ENDPOINT_FAILURES)
-    return `Not sent: ${key} failed ${failures.count} times in this run (last: ${short(failures.lastError, 200)}) and is marked bad until the run ends. `
-      + "Use another provider for this (find_paid_service, browse_services), or another way to do it, and deliver every part of the task that does not need it.";
-  if (!inspected.includes(key))
-    return `Not sent: ${key} failed in this run (${short(failures.lastError, 200)}) and has not been inspected. Call inspect_paid_service on it first (free) and fix the request from its schema, `
-      + "or use another provider. Meanwhile, deliver every part of the task that does not need it.";
-  return undefined;
+  if (previous === undefined) return undefined;
+  return `Not sent: this exact request was already paid for in this run and failed (${short(previous, 240)}). Sending it unchanged would pay again for the same answer. `
+    + "Change the request (fix it from the seller's answer), use another provider, or do this part another way. Nothing was sent or paid this time.";
+}
+
+/** Whether a failed paid call took money, or may have: only then is its exact repeat refused. */
+function charged(result: { error?: string; data?: unknown }): boolean {
+  const data = result.data && typeof result.data === "object" ? result.data as Record<string, unknown> : {};
+  return (typeof data.charged_cost_cents === "number" && data.charged_cost_cents > 0) || data.outcome === "paid_failure" || data.outcome === "unknown"
+    || /payment state is unknown|without a verifiable settlement receipt/i.test(String(result.error ?? ""));
 }
 
 /**
@@ -126,22 +123,20 @@ export function refuseRepeat(state: PersistenceState, name: string, args: Record
  * reads beside the error; anything else returns undefined. A refusal by this
  * module or by the owner's standing rule is not a new failure of the seller.
  */
-export function recordResult(state: PersistenceState, name: string, args: Record<string, unknown>, result: { ok: boolean; error?: string }, refusal: boolean): string | undefined {
-  if (result.ok || refusal) return undefined;
+export function recordResult(state: PersistenceState, name: string, args: Record<string, unknown>, result: { ok: boolean; error?: string; data?: unknown }, refusal: boolean): string | undefined {
+  if (result.ok || refusal || name !== "call_paid_service") return undefined;
   const error = String(result.error ?? "failed");
-  state.failedCalls[callFingerprint(name, args)] = short(error, 400);
-  if (name !== "call_paid_service") return undefined;
+  const paid = charged(result);
+  if (paid) state.failedCalls[callFingerprint(name, args)] = short(error, 400);
   const key = endpointKey(args.url, args.method);
   if (!key) return undefined;
   const failures = { count: (state.endpointFailures[key]?.count ?? 0) + 1, lastError: short(error, 400) };
   state.endpointFailures[key] = failures;
-  const others = Object.keys(state.endpointFailures).filter((other) => other !== key);
   return [
     `${key} failed${failures.count > 1 ? ` ${failures.count} times` : ""} in this run.`,
-    "Read the seller's answer above: if the request was malformed, fix it (inspect_paid_service shows the schema); if the seller refused the content or is broken, switch to another provider (find_paid_service, browse_services) rather than rephrasing for the same one.",
-    failures.count >= BAD_ENDPOINT_FAILURES ? "It is now marked bad for this run and will not be called again." : "The exact same request will not be sent again.",
-    others.length ? `Also failed in this run: ${others.slice(0, 4).join(", ")}.` : "",
-    "Do not stop: deliver every part of the task that does not need this call, and keep trying the rest another way.",
+    "If the request was wrong, fix it from the seller's answer and call again; if the seller refused the content or is down, use another provider (find_paid_service).",
+    paid ? "This exact request was charged, so it will not be sent again unchanged." : "",
+    "Meanwhile deliver every part of the task that does not need this call.",
   ].filter(Boolean).join(" ");
 }
 

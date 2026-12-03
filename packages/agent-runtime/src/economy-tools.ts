@@ -124,7 +124,6 @@ export function economyTools(economy: Pick<EconomyGateway, "definitions" | "exec
   return {
     definitions: economy.definitions().filter(tool => !options.hidden?.has(tool.name)),
     execute: async (name, args, operationId) => {
-      if (options.resuming && name === "call_paid_service") await economy.execute("inspect_paid_service", { url: args.url, method: args.method, sample_body: args.body });
       const result = await economy.execute(name, args, operationId);
       if (name === "request_service" && result.ok) reflected = true;
       return result;

@@ -42,7 +42,7 @@ export const PROBE = Symbol.for("opencrowd.discovery.probe");
 
 export const NONE_FIT_NOTE = "CrowdCode read the task and found no paid service that does it. Don't guess at endpoints: do what you can with free tools, tell the owner what is missing, and record the need with request_service.";
 
-export const RANKED_NOTE = "Ranked by CrowdCode across Base, Solana and Tempo (AgentCash, Coinbase's x402 catalog, MPP catalog and CrowdCode reviews): quality, then effective price on best_network (about $0.03 more when USDC must move there first), then your balance. `networks` are where each can be paid; between equal fits, prefer one you already hold USDC on. transfer_needed: move USDC between your own networks first if you can, else say which network needs funds. Each result was probed just now: call it directly with the fields in `input`; inspect_paid_service only for an exact quote (sample_body) or the full schema.";
+export const RANKED_NOTE = "Ranked by CrowdCode across Base, Solana and Tempo (AgentCash, Coinbase's x402 catalog, MPP catalog and CrowdCode reviews): quality, then effective price on best_network (about $0.03 more when USDC must move there first), then your balance. `networks` are where each can be paid; between equal fits, prefer one you already hold USDC on. transfer_needed: move USDC between your own networks first if you can, else say which network needs funds. Each result was probed just now: call it directly with call_paid_service and the fields in `input`.";
 
 export interface DiscoveryOptions {
   /** Preferred settlement network when a service offers several (default base). */
@@ -53,6 +53,31 @@ export interface DiscoveryOptions {
   negotiated?: boolean;
   /** Spendable USDC per network: chooses among a service's offers and informs search ranking. */
   balances?: () => Promise<Partial<Record<OfferNetwork, number>>>;
+}
+
+const NO_OFFER_NEXT = "Many sellers check the body before they quote: call_paid_service with your real request gets the price itself (the owner's spending rules still apply), or inspect again with sample_body for an exact quote.";
+
+/**
+ * What an inspection that found nothing should say: the host could not be
+ * reached (DNS, refused connection, timeout), or it answered and asked for no
+ * payment. "Endpoint inspection failed" said neither (w150).
+ */
+export async function whyNoOffer(url: string, method: string, withBody: boolean, message?: string): Promise<string> {
+  let reached: string;
+  try {
+    const response = await fetch(url, { method: "GET", redirect: "manual", signal: AbortSignal.timeout(8_000) });
+    await response.body?.cancel().catch(() => undefined);
+    reached = `it answered HTTP ${response.status}${message ? ` (${message})` : ""}`;
+  } catch (error) {
+    const cause = (error as { cause?: { code?: string; message?: string } }).cause;
+    const code = cause?.code ?? (error as Error).name;
+    const unreachable = code === "ENOTFOUND" || code === "EAI_AGAIN" ? "its host has no DNS address"
+      : code === "ECONNREFUSED" ? "its host refused the connection"
+      : code === "TimeoutError" || code === "UND_ERR_CONNECT_TIMEOUT" ? "it did not answer within 8 seconds"
+      : `it could not be reached (${cause?.message ?? (error as Error).message})`;
+    return `${url} is unavailable: ${unreachable}. Nothing was sent to the seller or paid; check the URL, or use another service.`;
+  }
+  return `${url} gave no payment offer for ${method}${withBody ? " with this sample_body" : " to a request without a body"} (${reached}). ${NO_OFFER_NEXT} Nothing was paid.`;
 }
 
 /** One discovery implementation for both homes. Search ranking comes from
@@ -81,9 +106,18 @@ export class BaseServiceDiscovery {
       if (!(error instanceof DeadlineExceeded)) throw error;
       return { ok: false, error: `${originOf(input.url)} did not answer the inspection probe within ${Math.round(budgetMs / 1000)}s` };
     }
-    if (!result.found) return { ok: false, error: result.message ?? "Endpoint inspection failed" };
-    const advisory = result.advisories.find(a => a.method === (input.method ?? "POST").toUpperCase());
-    if (!advisory) return { ok: false, error: "The endpoint does not advertise this method" };
+    const method = (input.method ?? "POST").toUpperCase();
+    if (!result.found) return { ok: false, error: await whyNoOffer(input.url, method, input.body !== undefined, result.message) };
+    const advisory = result.advisories.find(a => a.method === method);
+    if (!advisory) {
+      // Not a refusal to call it (w150): many sellers check the body before
+      // they quote, so a probe without one sees no offer for their method.
+      const paid = result.advisories.filter((a) => (a.paymentOptions ?? []).length > 0).map((a) => a.method);
+      const others = result.advisories.map((a) => a.method);
+      return { ok: false, error: `${input.url} gave no payment offer for ${method}${input.body === undefined ? " to a request without a body" : " with this sample_body"}`
+        + `${paid.length ? `; it offers payment for ${paid.join(", ")}` : others.length ? `; it answers ${others.join(", ")} without asking for payment` : ""}. `
+        + `${NO_OFFER_NEXT} Nothing was paid.` };
+    }
     // x402 `accepts` and MPP `WWW-Authenticate: Payment` challenges arrive as one list.
     const offers = (advisory.paymentOptions ?? []).map((option) => classifyOffer(option as Record<string, any>));
     const offer = await this.select(offers);

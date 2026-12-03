@@ -385,8 +385,6 @@ export class MachineWorker {
         const started = Date.now();
         let output: ToolResult;
         try {
-          if (saved?.approvalPending && name === "call_paid_service" && economy)
-            await economy.execute("inspect_paid_service", { url: args.url, method: args.method, sample_body: args.body });
           const refused = checkAction(actionPolicy, policyState, name, args);
           // A long output is written whole to the session before the cap (w152).
           output = refused ? { ok: false, error: refused } : capToolResult(await spillToolResult(session, name, await this.withinDeadline(wireName, invoke)));

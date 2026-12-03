@@ -290,8 +290,8 @@ surface is:
 | --- | --- |
 | `get_wallet_status` | Public AgentCash balances, deposit addresses, and funding links. |
 | `find_paid_service` | Discover a known origin directly, or search an unknown capability across Base, Solana and Tempo, ranked by CrowdCode's `find_service` (quality, then effective price including a cross-network transfer, then balance) when CrowdCode is on. |
-| `inspect_paid_service` | Exact endpoint, input schema, price ceiling, supported rail, and CrowdCode evidence. |
-| `call_paid_service` | Revalidate and execute one inspected call through the enforced lifecycle. |
+| `inspect_paid_service` | Optional: exact endpoint, input schema, price, supported rail, and CrowdCode evidence, or a quote for a sample body. |
+| `call_paid_service` | Quote and execute one call through the enforced lifecycle; no prior inspection is needed. |
 | `review_paid_service` | Review one immutable stored purchase using its receipt evidence. |
 | `bridge_usdc` | Optional explicit financial action through AgentCash. |
 
@@ -302,7 +302,7 @@ Every potentially paid call follows:
 
 ```text
 find/discover
-  -> inspect exact endpoint/schema/price
+  -> quote the real request (inspect_paid_service is optional)
   -> CrowdCode pre-check
   -> approval rule or human decision
   -> local budget reservation
