@@ -14,6 +14,7 @@ import {
 } from "@opencrowd/protocol";
 import type { EconomyGateway } from "@opencrowd/economy";
 import { repairToolPairs } from "./tool-pairs.js";
+import { RuntimePause } from "./pause.js";
 import { capToolResult, runAgentTaskDetailed, spillToolResult, type DynamicToolDefinition, type LlmProvider, type LoopCheckpoint, type ToolCallContext, type ToolExecutor } from "./index.js";
 import { hostedDynamicTools } from "./hosted-economy.js";
 import { toolDeadlineError, toolDeadlineMs } from "./tool-deadlines.js";
@@ -75,12 +76,7 @@ export function compactWorkerState(state: WorkerState): boolean {
   return changed;
 }
 
-export class RuntimePause extends Error {
-  constructor(readonly outcome: RunOutcome, readonly operationId: string, message: string) {
-    super(message);
-    this.name = "RuntimePause";
-  }
-}
+export { RuntimePause };
 
 interface DurableRun {
   inbox?: Array<{ id: string; prompt: string }>;

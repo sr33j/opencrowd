@@ -165,6 +165,45 @@ export function raisedOutputTokens(current: number, ceiling: number | undefined)
   return Math.min(ceiling, current * 4);
 }
 
+/** A raised turn the wallet could not reserve: the cap it was asked with and what the seller wanted for it. */
+export interface UnaffordableOutputQuote { cap: number; needUsd: number }
+
+/**
+ * The cap a raised turn is asked again with when the wallet cannot reserve
+ * what the raise costs, or `ordinary` when no raise is known to fit.
+ *
+ * On 2026-12-03 an owner's chief of staff, at the end of seven minutes of
+ * research, wrote its answer as one reply and was cut off at 4,096 tokens. The
+ * turn was asked again with 16,384 (`raisedOutputTokens`), quoted $0.854; the
+ * wallet could spend $0.717, and the run paused for funds with no answer at
+ * all. About 11,000 tokens would have fitted, and the reply, when the owner
+ * had added funds, was 8,584.
+ *
+ * A quote is a fixed part for the input and a price per output token, and the
+ * runtime knows neither: they are the seller's and the gateway's. Each funds
+ * pause says what that cap needed and what the wallet holds. From one pause
+ * the cap is cut in proportion, which is the most that could fit (all of a
+ * quote being output); from two, the line through them is the quote itself,
+ * and the cap is the one it puts within the wallet, less 2% and rounded down
+ * to 256 tokens. Two refits at most: a third pause asks at the ordinary cap.
+ */
+export function fittedOutputTokens(quotes: readonly UnaffordableOutputQuote[], heldUsd: number, ordinary: number): number {
+  const valid = quotes.every(q => Number.isFinite(q.cap) && q.cap > 0 && Number.isFinite(q.needUsd) && q.needUsd > 0);
+  if (!quotes.length || quotes.length > 2 || !valid || !Number.isFinite(heldUsd) || heldUsd <= 0) return ordinary;
+  // A quote grows with its cap, so nothing at or above a cap that did not fit will.
+  const below = Math.min(...quotes.map(q => q.cap)) - 1;
+  let fits: number;
+  const [a, b] = quotes;
+  if (!b || a.cap === b.cap) fits = a.cap * Math.min(1, heldUsd / a.needUsd);
+  else {
+    const perToken = (a.needUsd - b.needUsd) / (a.cap - b.cap);
+    if (!(perToken > 0) || !Number.isFinite(perToken)) return ordinary;
+    fits = ((heldUsd - (a.needUsd - a.cap * perToken)) / perToken) * 0.98;
+  }
+  const cap = Math.min(below, Math.floor(fits / 256) * 256);
+  return Number.isFinite(cap) && cap > ordinary ? cap : ordinary;
+}
+
 /**
  * What one turn's input may cost before the run starts summarising its older
  * history away, in US dollars.

@@ -4,7 +4,8 @@ import { isAbsolute } from "node:path";
 import { OPEN_CROWD_TOOLS, RunBudgetReached, hostOffers, readArtifact, type ToolResult } from "@opencrowd/core";
 import { boundResponse } from "@opencrowd/economy";
 import type { DynamicToolDefinition, LlmProvider, LlmResponse } from "./index.js";
-import { RuntimePause, type HostedToolExecutor } from "./worker.js";
+import { type HostedToolExecutor } from "./worker.js";
+import { RuntimePause, pauseFunding } from "./pause.js";
 import { chatOnlyMessages } from "./chat-only.js";
 
 /** A definitive request failure with resolved payment state; fail with the
@@ -117,7 +118,9 @@ export function createHostedProvider(options: { socketPath: string; runId: strin
       if (result.status === "paused") {
         if (!["waiting_for_approval", "waiting_for_funds", "waiting_for_delegation", "payment_unknown"].includes(result.outcome)
           || result.operationId !== operationId) throw new Error("Invalid hosted pause response");
-        throw new RuntimePause(result.outcome, operationId, String(result.message ?? "Run paused"));
+        // A funds pause's amounts let the loop ask a raised turn again within the wallet (fittedOutputTokens).
+        throw new RuntimePause(result.outcome, operationId, String(result.message ?? "Run paused"),
+          result.outcome === "waiting_for_funds" ? pauseFunding(result.funding) : undefined);
       }
       if (result.status !== "complete" || typeof result.response?.content !== "string" || !Array.isArray(result.response.toolCalls))
         throw new Error("Invalid hosted model response");

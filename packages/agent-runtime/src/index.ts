@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { capStrings, centsPer1kToUsdPerMillion, contextLimits, isOutputLimitFinishReason, outputCeilingTokens, raisedOutputTokens, FinancialStateSchema, MAX_EXTERNAL_STRING_CHARS, stripReasoning, CROWDCODE_STOP, type ActionPolicy, type FinancialState } from "@opencrowd/protocol";
+import { capStrings, centsPer1kToUsdPerMillion, type UnaffordableOutputQuote, contextLimits, fittedOutputTokens, isOutputLimitFinishReason, outputCeilingTokens, raisedOutputTokens, FinancialStateSchema, MAX_EXTERNAL_STRING_CHARS, stripReasoning, CROWDCODE_STOP, type ActionPolicy, type FinancialState } from "@opencrowd/protocol";
 import { completeWithContext, type ContextState, type ModelPrices } from "./context.js";
+import { RuntimePause, refusedQuote } from "./pause.js";
 import { inferenceSpent, moneyLine, newMoneyTrack, recordSpend } from "./money-line.js";
 import { moneyReader } from "./money-reads.js";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
@@ -975,6 +976,21 @@ const LOOP_RANK = { restart: 0, nudge: 1, stop: 2 } as const;
 /** Continuations of an answer cut off by the model's output limit before it is delivered as it stands. */
 const OUTPUT_CONTINUATIONS = 3;
 
+/**
+ * Where a long reply goes instead of one giant output. On 2026-12-03 an
+ * owner's chief of staff wrote its research report as one reply, twice: cut
+ * off at 4,096 tokens with nothing kept, then, after a paid retry, its
+ * complete_session carried a 16,700-character summary that took 5,801 tokens.
+ * A model told once where a long text belongs does not lose a turn to it.
+ */
+const LONG_OUTPUT_ADVICE = "Write a long report or file with save_file, in parts if it is long: save_file without append for the first part and with append: true for each next part (at most about 20 kB each). Keep complete_session's final_message short: a summary of a few paragraphs that names the file, not the whole report.";
+/** Said when a turn that wrote nothing usable is asked again with a larger cap. */
+const raisedNudge = (cut: number, raised: number) =>
+  `CrowdCode: your last reply was cut off at ${cut.toLocaleString("en-US")} output tokens, and none of it was kept. You may answer again with up to ${raised.toLocaleString("en-US")}. ${LONG_OUTPUT_ADVICE}`;
+/** Said when a turn that wrote nothing usable cannot be given a larger cap, because of `why`. */
+const keptNothingNudge = (cap: number, why: string) =>
+  `CrowdCode: your last reply was cut off at ${cap.toLocaleString("en-US")} output tokens, none of it was kept, and ${why}. Do not write it as one reply again. ${LONG_OUTPUT_ADVICE}`;
+
 async function runAgentTaskLoop(session: SessionState, task: string, options: AgentRunOptions = {}): Promise<AgentTaskResult> {
   const enabledTools: ToolName[] = options.chatOnly ? [] : options.tools
     // list_files is read_file on a folder now: its slot went to publish_site (SRI-166), still within 32 tools.
@@ -1273,6 +1289,8 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     await checkpoint(turn + 1);
     return true;
   };
+  /** The raised caps the wallet could not reserve, while a cut-off turn is being fitted (`fittedOutputTokens`). */
+  let unaffordable: UnaffordableOutputQuote[] = [];
   let subagentCount = 0;
   const backgroundSubagents = new Map<string, BackgroundSubagent>();
   const subagentLimiter = createLimiter(options.subagent?.maxParallel ?? 4);
@@ -1351,8 +1369,37 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
           : `Stopped: the session budget is exhausted (${error.message}).`);
         return { outcome: options.hosted ? "budget_exhausted" : "stopped", summary, turns: turn + 1 };
       }
+      // A raised turn the wallet cannot reserve is not a funds stop: the run
+      // has done its work and has money left (2026-12-03). It is asked again
+      // with the largest cap the pauses say fits, and at the ordinary cap,
+      // told where a long reply goes, when none does. Only a turn at the
+      // ordinary cap pauses for funds. Nothing was paid for a refused call.
+      const raised = contextState.outputTokens;
+      if (error instanceof RuntimePause && error.outcome === "waiting_for_funds" && raised && raised > limits.outputTokens) {
+        const refused = refusedQuote(error.funding);
+        if (refused) unaffordable.push({ cap: raised, needUsd: refused.needUsd });
+        const fitted = refused ? fittedOutputTokens(unaffordable, refused.heldUsd, limits.outputTokens) : limits.outputTokens;
+        // No later cut-off in this stretch is raised past what the wallet just refused.
+        contextState.affordableOutputTokens = fitted;
+        if (fitted > limits.outputTokens) {
+          contextState.outputTokens = fitted;
+          options.onProgress?.({ type: "calling_llm", message: `The wallet cannot reserve ${raised.toLocaleString("en-US")} output tokens; asking again with ${fitted.toLocaleString("en-US")}` });
+        } else {
+          contextState.outputTokens = undefined;
+          contextState.prepared = false;
+          unaffordable = [];
+          outputContinuationNudges += 1;
+          const nudge: LlmMessage = { role: "user", content: keptNothingNudge(limits.outputTokens, "the wallet cannot pay for a longer reply") };
+          messages.push(nudge);
+          await onMessage(nudge);
+          options.onProgress?.({ type: "calling_llm", message: `The wallet cannot reserve a larger output cap; asking again with ${limits.outputTokens.toLocaleString("en-US")}` });
+        }
+        await checkpoint(turn + 1);
+        continue;
+      }
       throw error;
     }
+    unaffordable = [];
     // A chat-only run executes nothing: a seller that answers with a tool call
     // anyway gets its words delivered and its call dropped.
     if (options.chatOnly && response.toolCalls.length) response = { ...response, toolCalls: [] };
@@ -1364,17 +1411,28 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     // the larger cap pays for it. Prose cut off is continued as before.
     const cutOff = isOutputLimitFinishReason(response.finishReason);
     const turnCap = contextState.outputTokens ?? limits.outputTokens;
-    const raisedCap = cutOff && !options.chatOnly && (response.toolCalls.length > 0 || !response.content.trim())
-      ? raisedOutputTokens(turnCap, outputCeiling) : turnCap;
+    const nothingKept = !response.content.trim() && response.toolCalls.length === 0;
+    // Never past what the wallet has refused since the last turn that was not cut off.
+    const ceiling = contextState.affordableOutputTokens === undefined ? outputCeiling
+      : Math.min(outputCeiling ?? contextState.affordableOutputTokens, contextState.affordableOutputTokens);
+    const raisedCap = cutOff && !options.chatOnly && (response.toolCalls.length > 0 || nothingKept)
+      ? raisedOutputTokens(turnCap, ceiling) : turnCap;
     if (raisedCap > turnCap) {
       await checkpoint(turn, response, completedTools);
       // Set after the checkpoint, so a resumed run replaying this response raises the cap exactly once.
       contextState.outputTokens = raisedCap;
-      options.onProgress?.({ type: "calling_llm", message: `The model's tool call was cut off at ${turnCap.toLocaleString("en-US")} output tokens; asking again with ${raisedCap.toLocaleString("en-US")}` });
+      // A reply that kept nothing was most often the answer itself, written
+      // whole: the model is told where a long one goes as it is asked again.
+      if (nothingKept) {
+        const nudge: LlmMessage = { role: "user", content: raisedNudge(turnCap, raisedCap) };
+        messages.push(nudge);
+        await onMessage(nudge);
+      }
+      options.onProgress?.({ type: "calling_llm", message: `The model's ${nothingKept ? "reply" : "tool call"} was cut off at ${turnCap.toLocaleString("en-US")} output tokens; asking again with ${raisedCap.toLocaleString("en-US")}` });
       continue;
     }
-    // The next turn that is not cut off goes back to the ordinary cap.
-    if (!cutOff) contextState.outputTokens = undefined;
+    // The next turn that is not cut off goes back to the ordinary cap, and may be raised again.
+    if (!cutOff) { contextState.outputTokens = undefined; contextState.affordableOutputTokens = undefined; }
     if (!restored?.response && (response.content || response.toolCalls.length > 0)) {
       // Tool calls cut off by the provider's output limit are incomplete and
       // must never execute. Preserve only the partial prose for continuation.
@@ -1405,6 +1463,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
         role: "user",
         content: options.chatOnly
           ? "Your previous response hit the provider output limit. Continue the answer exactly where it stopped, without repeating what you already wrote."
+          : nothingKept ? keptNothingNudge(turnCap, "a longer reply is not available")
           : "Your previous response hit the provider output limit. Any tool calls in that response were discarded and did not execute. If you were calling a tool, issue a complete, shorter tool call; a file too long for one reply goes in parts, save_file without append for the first part and with append: true for each next part (at most about 20 kB each). Otherwise continue the answer exactly where it stopped. Put only the remaining suffix in complete_session.final_message; the runtime will prepend the saved prefix. Do not repeat completed material."
       };
       messages.push(nudge);
