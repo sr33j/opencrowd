@@ -984,12 +984,19 @@ const OUTPUT_CONTINUATIONS = 3;
  * A model told once where a long text belongs does not lose a turn to it.
  */
 const LONG_OUTPUT_ADVICE = "Write a long report or file with save_file, in parts if it is long: save_file without append for the first part and with append: true for each next part (at most about 20 kB each). Keep complete_session's final_message short: a summary of a few paragraphs that names the file, not the whole report.";
+/**
+ * A reply cut off with nothing kept. A hosted gateway drops a cut-off reply's
+ * tool calls before the runtime sees them, so this is also a tool call that
+ * was cut off, and the model must hear that it did not run.
+ */
+const keptNothing = (cap: number) =>
+  `CrowdCode: your last reply was cut off at ${cap.toLocaleString("en-US")} output tokens and none of it was kept: any tool calls in that response were discarded and did not execute.`;
 /** Said when a turn that wrote nothing usable is asked again with a larger cap. */
 const raisedNudge = (cut: number, raised: number) =>
-  `CrowdCode: your last reply was cut off at ${cut.toLocaleString("en-US")} output tokens, and none of it was kept. You may answer again with up to ${raised.toLocaleString("en-US")}. ${LONG_OUTPUT_ADVICE}`;
+  `${keptNothing(cut)} You may answer again with up to ${raised.toLocaleString("en-US")}. ${LONG_OUTPUT_ADVICE}`;
 /** Said when a turn that wrote nothing usable cannot be given a larger cap, because of `why`. */
 const keptNothingNudge = (cap: number, why: string) =>
-  `CrowdCode: your last reply was cut off at ${cap.toLocaleString("en-US")} output tokens, none of it was kept, and ${why}. Do not write it as one reply again. ${LONG_OUTPUT_ADVICE}`;
+  `${keptNothing(cap)} ${why} Do not write it as one reply again. ${LONG_OUTPUT_ADVICE}`;
 
 async function runAgentTaskLoop(session: SessionState, task: string, options: AgentRunOptions = {}): Promise<AgentTaskResult> {
   const enabledTools: ToolName[] = options.chatOnly ? [] : options.tools
@@ -1389,7 +1396,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
           contextState.prepared = false;
           unaffordable = [];
           outputContinuationNudges += 1;
-          const nudge: LlmMessage = { role: "user", content: keptNothingNudge(limits.outputTokens, "the wallet cannot pay for a longer reply") };
+          const nudge: LlmMessage = { role: "user", content: keptNothingNudge(limits.outputTokens, "The wallet cannot pay for a longer reply.") };
           messages.push(nudge);
           await onMessage(nudge);
           options.onProgress?.({ type: "calling_llm", message: `The wallet cannot reserve a larger output cap; asking again with ${limits.outputTokens.toLocaleString("en-US")}` });
@@ -1463,7 +1470,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
         role: "user",
         content: options.chatOnly
           ? "Your previous response hit the provider output limit. Continue the answer exactly where it stopped, without repeating what you already wrote."
-          : nothingKept ? keptNothingNudge(turnCap, "a longer reply is not available")
+          : nothingKept ? keptNothingNudge(turnCap, "A longer reply is not available.")
           : "Your previous response hit the provider output limit. Any tool calls in that response were discarded and did not execute. If you were calling a tool, issue a complete, shorter tool call; a file too long for one reply goes in parts, save_file without append for the first part and with append: true for each next part (at most about 20 kB each). Otherwise continue the answer exactly where it stopped. Put only the remaining suffix in complete_session.final_message; the runtime will prepend the saved prefix. Do not repeat completed material."
       };
       messages.push(nudge);
