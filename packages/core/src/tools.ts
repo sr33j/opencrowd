@@ -1,7 +1,7 @@
 import { budgetStatus, createSession } from "./session.js";
 import { appendArtifact, isArtifactDirectory, listArtifacts, listOtherChatArtifacts, readArtifactForModel, saveArtifact } from "./artifacts.js";
 import { readLedger, appendLedgerEntry } from "./ledger.js";
-import { DEFAULT_SHELL_TIMEOUT_MS, maxShellTimeoutMs, runShell, shellJobStatus, startShellJob, stopShellJob } from "./shell.js";
+import { DEFAULT_SHELL_TIMEOUT_MS, maxShellTimeoutMs, runShell, SHELL_TIMEOUT_CEILING_MS, shellJobStatus, startShellJob, stopShellJob } from "./shell.js";
 import { recordLocalHarnessFeedback } from "./harness-feedback.js";
 import type { ToolName } from "./tool-definitions.js";
 import type { ProgressEvent, SessionState, ToolResult } from "./types.js";
@@ -74,7 +74,9 @@ export async function executeTool(name: ToolName, args: Record<string, unknown>,
         const cwd = optionalString(args.cwd, "cwd") ?? context.session.sessionDir;
         if (args.background === true) {
           context.onProgress?.({ type: "running_shell", message: "Starting a background shell job" });
-          return ok(await startShellJob(context.session, args.command, cwd, shellTimeoutMs(args.timeout_ms, maxShellTimeoutMs())));
+          const jobTimeout = typeof args.timeout_ms === "number" && Number.isInteger(args.timeout_ms)
+            ? Math.min(SHELL_TIMEOUT_CEILING_MS, Math.max(1, args.timeout_ms)) : SHELL_TIMEOUT_CEILING_MS;
+          return ok(await startShellJob(context.session, args.command, cwd, jobTimeout));
         }
         context.onProgress?.({ type: "running_shell", message: "Running gated shell command" });
         const timeoutMs = shellTimeoutMs(args.timeout_ms);

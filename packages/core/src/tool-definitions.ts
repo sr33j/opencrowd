@@ -1,5 +1,5 @@
 import { HARNESS_FEEDBACK_CATEGORIES, HARNESS_FEEDBACK_LIMITS, HARNESS_FEEDBACK_SEVERITIES } from "@opencrowd/protocol";
-import { DEFAULT_SHELL_TIMEOUT_MS, maxShellTimeoutMs, SHELL_JOB_MAX_WAIT_MS } from "./shell.js";
+import { DEFAULT_SHELL_TIMEOUT_MS, maxShellTimeoutMs, SHELL_JOB_MAX_WAIT_MS, SHELL_TIMEOUT_CEILING_MS } from "./shell.js";
 
 /**
  * Built-in local tool registry. Paid capability is NOT here: it comes from
@@ -161,7 +161,7 @@ function toolParameters(name: ToolName): JsonSchema {
       return objectSchema({
         command: stringSchema("Shell command; several lines are fine. Required unless job_id is given."),
         cwd: stringSchema("Working directory, relative to the session directory (the default); it must exist and be inside the workspace. Relative paths in the command resolve from here, so artifacts/<name> is the same file save_file writes and the user receives."),
-        timeout_ms: integerSchema(`Timeout in milliseconds (default ${DEFAULT_SHELL_TIMEOUT_MS}, maximum ${maxShellTimeoutMs()}; a background job's default is the maximum). Pass the real time a long build or download needs; the command is stopped at the timeout.`),
+        timeout_ms: integerSchema(`Timeout in milliseconds (default ${DEFAULT_SHELL_TIMEOUT_MS}, maximum ${maxShellTimeoutMs()}; a background job may run up to ${SHELL_TIMEOUT_CEILING_MS}, its default). Pass the real time a long build or download needs; the command is stopped at the timeout.`),
         background: { type: "boolean", description: "true starts the command as a background job and returns its job_id at once." },
         job_id: stringSchema("A background job's id: report its state, exit code and log tail instead of running a command."),
         wait_ms: integerSchema(`With job_id: wait up to this long (at most ${SHELL_JOB_MAX_WAIT_MS}) for the job to finish before reporting.`),

@@ -432,6 +432,8 @@ export interface ShellJobStatus {
   exit_code: number | null;
   started_at: string;
   elapsed_ms: number;
+  /** When the job is stopped if it has not finished. */
+  timeout_ms: number;
   /** Everything the job printed, stdout and stderr together, under the session directory. */
   log_file: string;
   log_bytes: number;
@@ -470,15 +472,20 @@ export const SHELL_JOB_MAX_WAIT_MS = 600_000;
  * shell alive until it finishes or its timeout. Its stdout and stderr go to
  * `context/jobs/<id>.log`, and `shellJobStatus` reports on it, waiting for it
  * when asked. Jobs end with the run that started them (`stopShellJobs`).
+ *
+ * A job holds nothing up while it runs, so it may run to the shell's
+ * ceiling (SHELL_TIMEOUT_CEILING_MS), not the foreground maximum: on
+ * production a 750-million-step simulation started as a job was stopped at
+ * the standard tier's 300 s (w152, run 1be2660a).
  */
 export async function startShellJob(
   state: SessionState,
   command: string,
   cwd = state.sessionDir,
-  timeoutMs = maxShellTimeoutMs(),
+  timeoutMs = SHELL_TIMEOUT_CEILING_MS,
   options: Omit<ShellOptions, "signal" | "outputCapBytes"> = {}
 ): Promise<ShellJobStatus> {
-  const prepared = await prepareShell(state, command, cwd, timeoutMs, options);
+  const prepared = await prepareShell(state, command, cwd, timeoutMs, { maxTimeoutMs: SHELL_TIMEOUT_CEILING_MS, ...options });
   const id = `job-${randomBytes(4).toString("hex")}`;
   const dir = join(state.sessionDir, JOBS_DIR);
   await mkdir(dir, { recursive: true });
@@ -597,7 +604,7 @@ async function jobStatus(job: ShellJob): Promise<ShellJobStatus> {
   const seconds = Math.round(job.timeoutMs / 1000);
   return {
     job_id: job.id, state: job.state, command: job.command, cwd: job.cwd, exit_code: job.exitCode,
-    started_at: new Date(job.startedAt).toISOString(), elapsed_ms: Date.now() - job.startedAt,
+    started_at: new Date(job.startedAt).toISOString(), elapsed_ms: Date.now() - job.startedAt, timeout_ms: job.timeoutMs,
     log_file: job.logRel, ...tail,
     note: job.state === "running"
       ? `Running in the background (stopped after ${seconds} s, or when this run ends). Check it with run_shell {"job_id": "${job.id}", "wait_ms": 60000}, which returns as soon as it finishes; read its whole log at ${job.logRel}. Wait for it before you complete the session.`
