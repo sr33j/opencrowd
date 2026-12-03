@@ -44,17 +44,18 @@ describe("find_paid_service results come back inspected (w107 phase 0)", () => {
     expect(found.ok).toBe(true);
     const [first, second] = (found.data as { services: Record<string, unknown>[] }).services;
     expect(first).toMatchObject({
-      endpoint: ENDPOINT, inspected: true,
+      endpoint: ENDPOINT,
       input: { query: "string, required: Search query", numResults: "number: Number of results to return (max 10)", type: "string one of auto|neural|keyword" },
       returns: "{results[{title,url,text}],requestId}"
     });
-    // A result the search did not probe still needs an inspection.
-    expect(second.inspected).toBeUndefined();
+    expect(second.endpoint).toBe("https://other.example/x");
     const call = await gateway.execute("call_paid_service", { url: ENDPOINT, method: "POST", body: { query: "x" }, purpose: "the task needs news; this call searches" });
     expect(call.ok).toBe(true);
     expect(agentcash.fetchCalls).toHaveLength(1);
-    const refused = await gateway.execute("call_paid_service", { url: "https://other.example/x", method: "POST", body: {} });
-    expect(refused.error).toMatch(/inspect_paid_service must run/);
+    // A result the search did not probe is called directly too: the call gets its own quote (w150).
+    const unprobed = await gateway.execute("call_paid_service", { url: "https://other.example/x", method: "POST", body: {} });
+    expect(unprobed.ok).toBe(true);
+    expect(agentcash.fetchCalls).toHaveLength(2);
   });
 
   it("reads the discovery extension's body/queryParams wrappers and stays within a few hundred characters", () => {

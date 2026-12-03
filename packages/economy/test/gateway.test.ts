@@ -152,11 +152,13 @@ describe("purchase lifecycle", () => {
     expect((result.data as Record<string, unknown>).outcome).toBe("paid_success");
   });
 
-  it("still requires an inspection when none was stored for the session", async () => {
-    const { gateway } = await setup();
-    const result = await gateway.execute("call_paid_service", { url: ENDPOINT, method: "POST", max_cost_cents: 10 });
-    expect(result.ok).toBe(false);
-    expect(result.error).toContain("inspect_paid_service must run");
+  it("pays without a prior inspection: the call gets the quote for its own request (w150)", async () => {
+    const { gateway, agentcash } = await setup();
+    const result = await gateway.execute("call_paid_service", { url: ENDPOINT, method: "POST", body: { q: "x" } });
+    expect(result.ok).toBe(true);
+    expect(agentcash.fetchCalls).toHaveLength(1);
+    // The quote it got (the mock's $0.05) is the ceiling it pays at.
+    expect(agentcash.fetchCalls[0]).toMatchObject({ url: ENDPOINT, method: "POST", maxAmountUsd: 0.05 });
   });
 
   it("records claimed payment without a settlement receipt as unknown, never paid_success", async () => {
@@ -248,11 +250,15 @@ describe("purchase lifecycle", () => {
     expect(normalizeEvidence({ score: 3.1, n_eff: 2 })).toMatchObject({ score: 3.1, floorScore: 3.1 });
   });
 
-  it("requires inspection before calling", async () => {
-    const { gateway } = await setup();
+  it("says no price could be had, and sends nothing, when the endpoint gives no quote (w150)", async () => {
+    class NoQuote extends MockAgentCashAdapter {
+      override async checkEndpointSchema() { return { ok: false, error: "https://svc.example/api/lookup is unavailable: its host has no DNS address." }; }
+    }
+    const { gateway, agentcash } = await setup({ agentcash: new NoQuote() });
     const result = await gateway.execute("call_paid_service", { url: ENDPOINT, max_cost_cents: 10 });
     expect(result.ok).toBe(false);
-    expect(result.error).toContain("inspect_paid_service must run");
+    expect(result.error).toMatch(/no DNS address.*Nothing was sent or paid/);
+    expect(agentcash.fetchCalls).toHaveLength(0);
   });
 
   it("reserves budget before payment and refuses over-budget calls", async () => {

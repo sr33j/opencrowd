@@ -52,7 +52,6 @@ First launch is two steps — there is no wallet setup:
 ❯ find a service that returns live weather and get today's forecast
 
   → find_paid_service "live weather forecast"
-  → inspect_paid_service POST api.weatherstation.xyz/forecast
   $ paid $0.02 → api.weatherstation.xyz (paid_success) · saved forecast.json
   → review_paid_service rating=5
 

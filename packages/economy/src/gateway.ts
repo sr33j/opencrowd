@@ -327,7 +327,7 @@ export class EconomyGateway {
       // the real body; the probed offers say what it costs (SRI-163).
       const quoted = Array.isArray(probe.offers) ? quotedPrices(probe.offers as never) : {};
       const prices = quoted.from_usd !== undefined ? { price_usd: quoted.from_usd, ...(quoted.max_usd !== undefined ? { max_usd: quoted.max_usd } : {}) } : {};
-      return { ...row, ...prices, ...(input ? { input } : {}), ...(output ? { returns: output } : {}), ...(free ? { free: true } : {}), inspected: true };
+      return { ...row, ...prices, ...(input ? { input } : {}), ...(output ? { returns: output } : {}), ...(free ? { free: true } : {}) };
     });
     if (recorded.length) await this.rememberInspections(recorded);
     return { ...(data as Record<string, unknown>), services: shown };
@@ -498,17 +498,29 @@ export class EconomyGateway {
     // an endpoint, and "inspect it first" would be the wrong advice (SRI-119).
     const malformed = endpointProblem(endpoint);
     if (malformed) return { ok: false, error: `${malformed} Nothing was paid.` };
-    // No method given: the one this endpoint was inspected with, never a
-    // silent POST. A run that meant to read three job pages sent them as POSTs
-    // because POST was the default (SRI-166).
+    // No method given: the one this endpoint was inspected or listed with,
+    // never a silent POST when GET is what is known. A run that meant to read
+    // three job pages sent them as POSTs because POST was the default (SRI-166).
     const inspections = await this.loadInspections();
-    const inspectedMethods = [...new Set([...inspections.values()].filter((i) => i.endpoint === endpoint).map((i) => i.method))];
+    const inspectedMethods = [...new Set([...inspections.values()].filter((i) => sameEndpoint(i.endpoint, endpoint)).map((i) => i.method))];
     const method = (stringArg(args.method) ?? (asked !== endpoint ? "GET" : inspectedMethods.length === 1 ? inspectedMethods[0] : "POST")).toUpperCase();
     // GET carries its inputs in the query string: a body on GET fails before payment.
     const { url: target, body } = requestFor(endpoint, method, args.body);
-    const inspection = inspections.get(inspectionKey(endpoint, method));
-    if (!inspection) {
-      return { ok: false, error: `inspect_paid_service must run for ${method} ${endpoint} before call_paid_service${stringArg(args.method) ? "" : " (no method was given, so this assumed POST; pass method GET to read a page)"}` };
+    // No inspection is required (w150): this call gets the seller's quote
+    // itself, from the real request, as it must to pay. An earlier inspection
+    // or search result only adds what it learned (rail, payee, whether the
+    // target is a website), matched with or without its query string or a
+    // trailing slash. Hosted, the gateway quotes and applies the owner's rules;
+    // here the quote comes from an inspection with this request's body.
+    const known = findInspection(inspections, endpoint, method);
+    let inspection: Inspection;
+    if (known) inspection = known;
+    else if (this.options.hostedSpending) inspection = { endpoint, method, rail: "x402-base", evidence: { ok: true, unproven: true }, inspectedAt: new Date().toISOString() };
+    else {
+      const quoted = await this.inspectPaidService({ url: endpoint, method, ...(body !== undefined ? { sample_body: body } : {}) });
+      const fresh = quoted.ok ? findInspection(await this.loadInspections(), endpoint, method) : undefined;
+      if (!fresh) return { ok: false, error: `Could not get a price for ${method} ${endpoint}: ${quoted.error ?? "the endpoint gave no payment offer"} Nothing was sent or paid.` };
+      inspection = fresh;
     }
     // A plain website is not a paid service (SRI-166): call_paid_service never
     // sends it a request that could change something there.
@@ -528,13 +540,20 @@ export class EconomyGateway {
     // for something already bought is the one outcome worse than a refusal.
     const reread = await this.followUpRead(target, method, body);
     if (reread) return reread;
-    const requestedCostCents = intArg(args.max_cost_cents) ?? inspection.priceCeilingCents;
-    let quotedCostCents = requestedCostCents;
+    // Hosted: the caller's own ceiling only when it states one. Otherwise the
+    // owner's spending rules decide, as they do for every call (per-call
+    // limit, budgets, approvals); an inspection's price was a probe without
+    // the real body, and capping at it refused calls whose real quote was a
+    // cent higher (w150). Locally the quote is the ceiling, as before.
+    const statedCapCents = intArg(args.max_cost_cents);
+    const requestedCostCents = statedCapCents ?? (this.options.hostedSpending ? undefined : inspection.priceCeilingCents);
+    let quotedCostCents = this.options.hostedSpending ? statedCapCents ?? inspection.priceCeilingCents ?? 0 : requestedCostCents;
+    const payCapCents = this.options.hostedSpending ? statedCapCents ?? OWNER_RULES_CAP_CENTS : undefined;
     let quoteIdentity: unknown;
     if (session.query && !this.options.hostedSpending) {
       const fresh = await this.options.agentcash.checkEndpointSchema({ url: target, method, body });
       if (!fresh.ok) return { ok: false, error: fresh.error };
-      if (railFromSchema(fresh.data) !== inspection.rail) return { ok: false, error: "The payment rail changed; inspect this service again." };
+      if (railFromSchema(fresh.data) !== inspection.rail) return { ok: false, error: `The payment rail of ${endpoint} changed since it was inspected; call it again to use the new one. Nothing was paid.` };
       const current = priceCeilingFromSchema(fresh.data);
       if (current !== undefined) quotedCostCents = Math.max(current, requestedCostCents ?? 0);
       quoteIdentity = fresh.data;
@@ -580,7 +599,7 @@ export class EconomyGateway {
         operationId,
         method,
         body,
-        maxAmountUsd: quotedCostCents / 100,
+        maxAmountUsd: (payCapCents ?? quotedCostCents) / 100,
         rail: inspection.rail,
         ...(purpose ? { purpose } : {}),
         ...(crowdcode ? {} : { review: false })
@@ -766,8 +785,8 @@ export class EconomyGateway {
     const job = jobHandle(url);
     await this.rememberInspection(inspectionKey(url, "GET"), registered);
     await this.rememberInspection(`job ${job}`, registered);
-    return { method: "GET", job, url, inspected: true,
-      note: `Collect this job with call_paid_service method GET and url "${job}" (a short handle for this url, already inspected; no inspect_paid_service needed). The call waits for the job by itself, up to ${Math.round(collectTiming.waitMs / 60000)} minutes, and polls before it completes are not charged: submit every job you need first, then collect them all in one turn instead of polling.` };
+    return { method: "GET", job, url,
+      note: `Collect this job with call_paid_service method GET and url "${job}" (a short handle for this url). The call waits for the job by itself, up to ${Math.round(collectTiming.waitMs / 60000)} minutes, and polls before it completes are not charged: submit every job you need first, then collect them all in one turn instead of polling.` };
   }
 
   /**
@@ -1147,6 +1166,36 @@ function inspectionKey(endpoint: string, method: string): string {
   return `${method} ${endpoint}`;
 }
 
+/**
+ * Without a caller's own max_cost_cents, the most a hosted call may be quoted
+ * before CrowdCode refuses it outright: the supervisor's ceiling. Far above any
+ * owner's per-call limit, so in practice the owner's spending rules (per-call
+ * limit, budgets, approvals) are what decide (w150).
+ */
+export const OWNER_RULES_CAP_CENTS = 1_000_000;
+
+/** An endpoint without its query string, fragment or trailing slash, host lowercased: what an inspection is about. */
+export function endpointIdentity(endpoint: string): string {
+  try {
+    const url = new URL(endpoint.trim());
+    return `${url.protocol}//${url.host.toLowerCase()}${url.pathname.replace(/\/+$/, "") || "/"}`;
+  } catch {
+    return endpoint.trim().replace(/[?#].*$/, "").replace(/\/+$/, "");
+  }
+}
+const sameEndpoint = (a: string, b: string) => a === b || endpointIdentity(a) === endpointIdentity(b);
+
+/** The inspection of this endpoint and method: exact first, then the same endpoint with another query string or a trailing slash. */
+function findInspection(inspections: Map<string, Inspection>, endpoint: string, method: string): Inspection | undefined {
+  const exact = inspections.get(inspectionKey(endpoint, method));
+  if (exact) return exact;
+  const identity = endpointIdentity(endpoint);
+  let found: Inspection | undefined;
+  for (const inspection of inspections.values())
+    if (inspection.method === method && endpointIdentity(inspection.endpoint) === identity && !inspection.collect) found = inspection;
+  return found;
+}
+
 export function originOf(endpoint: string): string {
   try {
     return new URL(endpoint).origin;
@@ -1211,7 +1260,7 @@ const TASK_MAX_CHARS = 1500;
 const RELIABILITY_NOTE = "Reliable first: it pays automatically within the owner's caps. Unverified may need the owner's approval; say so when you pick one. Unreliable is refused, so it is left out.";
 /** Said once per search over CrowdCode's index (C10, C12, C13). */
 const TIER_NOTE = "Ranked by CrowdCode's evidence: delivery and quality per dollar. tier proven = seen to deliver, popular = many payers and healthy; both pay automatically within the owner's caps. new = little evidence yet: it pays from the exploration allowance, and above it the owner is asked. bad is refused, so it is left out. explore: true means CrowdCode is trying it ahead of the best-known option; prefer the first fit unless the task needs otherwise.";
-const COMPACT_RANKED_NOTE = "Then by quality and effective price on best_network (about $0.03 more if USDC must move there). Between equal fits prefer `networks` you already hold USDC on. Results marked inspected were probed just now: call one directly with the fields its `input` lists; inspect_paid_service only for an exact quote (sample_body) or a URL the search did not return.";
+const COMPACT_RANKED_NOTE = "Then by quality and effective price on best_network (about $0.03 more if USDC must move there). Between equal fits prefer `networks` you already hold USDC on. Call one directly with call_paid_service and the fields its `input` lists.";
 /** The discovery note's word that the probe sweep ran out of time, kept when the note is rewritten. */
 function incompleteNote(data: unknown): string {
   const note = (data as { note?: unknown } | undefined)?.note;
@@ -1384,12 +1433,12 @@ const GATEWAY_TOOL_DEFINITIONS: GatewayToolDefinition[] = [
   },
   {
     name: "inspect_paid_service",
-    description: "Inspect one endpoint before calling it: exact input schema, price ceiling, supported payment rail, CrowdCode reliability state and reputation evidence. Needed before call_paid_service only for an endpoint find_paid_service did not just return (those come back inspected, with their input fields); also gives an exact quote with sample_body.",
+    description: "Optional: read one endpoint's input schema, price, payment networks, CrowdCode reliability and reputation without paying, or an exact quote for a body with sample_body. Never required before call_paid_service, which gets the quote itself.",
     parameters: {
       type: "object",
       properties: {
         url: { type: "string", description: "Exact endpoint URL" },
-        method: { type: "string", description: "HTTP method. Default: the method this endpoint was inspected with. Only paid x402/MPP services: an ordinary website is never sent a POST from here." },
+        method: { type: "string", description: "HTTP method (default POST)" },
         sample_body: { description: "Optional sample body to probe exact pricing without paying" }
       },
       required: ["url"],
@@ -1398,14 +1447,14 @@ const GATEWAY_TOOL_DEFINITIONS: GatewayToolDefinition[] = [
   },
   {
     name: "call_paid_service",
-    description: "Execute one inspected call through the enforced purchase lifecycle (reputation check, approval policy, budget reservation, payment, receipt). Requires a prior inspect_paid_service for the same url+method, or a find_paid_service result marked inspected.",
+    description: "Buy one call to a paid x402/MPP endpoint: it gets the seller's quote for this exact request, applies the owner's spending rules (approvals, budgets) and pays, then returns the answer and a receipt. No inspection is needed first. A failed call says whether anything was paid; fix the request and call again.",
     parameters: {
       type: "object",
       properties: {
-        url: { type: "string", description: "Exact endpoint URL from inspect_paid_service" },
-        method: { type: "string", description: "HTTP method. Default: the method this endpoint was inspected with. Only paid x402/MPP services: an ordinary website is never sent a POST from here." },
-        body: { description: "Request inputs matching the inspected schema; for GET they are sent as query parameters" },
-        max_cost_cents: { type: "integer", minimum: 1, description: "Price ceiling in cents; defaults to the inspected price" },
+        url: { type: "string", description: "Endpoint URL, as a search or the seller lists it" },
+        method: { type: "string", description: "HTTP method. Default: the method the search or an inspection listed, else POST" },
+        body: { description: "Request inputs as the seller's schema lists them; for GET they are sent as query parameters" },
+        max_cost_cents: { type: "integer", minimum: 1, description: "Optional: the most you will pay for this call, in cents; a quote at or below it is paid. Without it the owner's spending rules decide." },
         wait: { type: "boolean", description: "For a job's collect step (url job:…): false polls once instead of waiting for the job to finish (default true)." },
         purpose: { type: "string", maxLength: MAX_PURPOSE_CHARS, description: "One sentence: what the whole task needs, then this call's part of it, with the numbers (length, count, format, coverage). Example: \"the task needs a 60 s cartoon with the same two characters; this call makes clip 1 of 6\", not just \"a 10 s clip\". CrowdCode's judge reads it to say how well the service fits tasks like this, so a cap that forces several calls must be visible in it. No names, contact details, URLs or secrets. A job's collect step reuses its submit's." }
       },

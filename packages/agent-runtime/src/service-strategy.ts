@@ -138,7 +138,7 @@ export function recordServiceResult(
     log.searchesSinceCall = searches;
     if (searches >= SEARCHES_BEFORE_DECIDING)
       return `${searches} searches and tree reads since this run's last paid call. Decide now: call the best fit you have already found `
-        + "(results marked inspected need no inspect_paid_service), or stop and tell the owner what is missing, with request_service if a service would fix it.";
+        + "with call_paid_service, or stop and tell the owner what is missing, with request_service if a service would fix it.";
     return undefined;
   }
   if (name === "inspect_paid_service") {

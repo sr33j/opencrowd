@@ -236,6 +236,9 @@ export class HostedAgentCashAdapter implements AgentCashAdapter {
     if (!HOSTED_RAILS.includes(request.rail)) {
       return refuse(`this service settles on a payment network hosted agents cannot pay; hosted agents pay ${describeRails(HOSTED_RAILS)}`);
     }
+    // The hosted gateway pays GET and POST requests: say so before anything is sent (w150).
+    if (request.method.toUpperCase() !== "GET" && request.method.toUpperCase() !== "POST")
+      return refuse(`hosted agents can pay GET and POST endpoints, not ${request.method.toUpperCase()}. Nothing was sent or paid; use the seller's GET or POST route, or run_shell for a free endpoint.`);
     const serviceId = await this.directory.resolveServiceId(request.url)
       ?? `url:${createHash("sha256").update(request.url).digest("hex")}`;
     const method = request.method.toUpperCase();
@@ -373,7 +376,7 @@ export class HostedAgentCashAdapter implements AgentCashAdapter {
       return unpaid;
     }
     if (reply.code === "funding_required") {
-      return refuse(`${reply.error ?? "not enough USDC on this service's networks"} (funding_required)${await this.fundingHint(request)}`);
+      return refuse(`${reply.error ?? "not enough USDC on this service's networks"} (funding_required)${await this.fundingHint(request, reply.error)}`);
     }
     // The seller answered, but without a receipt the gateway could verify
     // (SRI-96): the answer is the run's to use, and the gateway's words say
@@ -459,7 +462,11 @@ export class HostedAgentCashAdapter implements AgentCashAdapter {
    * wallet must never be told to go and ask the owner for money, and a move
    * that would spend most of itself on the fee must never be made quietly.
    */
-  private async fundingHint(request: PaidFetchRequest): Promise<string> {
+  private async fundingHint(request: PaidFetchRequest, error?: string): Promise<string> {
+    // What the gateway said the call needs ("base needs 0.252000 USDC"): the
+    // caller's cap is often absent, so it is no measure of the price (w150).
+    const need = /\b(base|solana|tempo) needs ([\d.]+) USDC/i.exec(error ?? "");
+    const needUsd = need ? Number(need[2]) : request.maxAmountUsd;
     const wallet = await this.getBalance().catch(() => undefined);
     // What each network can spend. Base's figure is already net of hosting
     // owed (it is one of Base's holds); naming the debt says why Base spends
@@ -469,12 +476,12 @@ export class HostedAgentCashAdapter implements AgentCashAdapter {
     const total = available.reduce((sum, n) => sum + n.usd, 0);
     const owed = available.filter((n) => n.owed > 0).map((n) => `; ${n.network} is net of $${n.owed.toFixed(2)} owed for hosting`).join("");
     const line = ` Your spendable USDC: ${available.map((n) => `${n.network} ${n.usd.toFixed(2)}`).join(", ")} (total ${total.toFixed(2)}${owed}). If this task makes more paid calls, call plan_funding with all of them before moving anything: one move sized to the whole task, not one per call.`;
-    const target = RAIL_NETWORK[request.rail];
-    const funded = available.filter((n) => n.network !== target && n.usd >= request.maxAmountUsd).map((n) => n.network);
+    const target = (need?.[1].toLowerCase() as typeof RAIL_NETWORK[keyof typeof RAIL_NETWORK] | undefined) ?? RAIL_NETWORK[request.rail];
+    const funded = available.filter((n) => n.network !== target && n.usd >= needUsd).map((n) => n.network);
     const elsewhere = funded.length
       ? ` First look for an equivalent service you can already pay: find_paid_service lists every result's networks, and one on ${funded.join(" or ")} costs you no transfer fee.`
       : "";
-    const move = target ? planFundingMove(target, request.maxAmountUsd, available) : undefined;
+    const move = target ? planFundingMove(target, needUsd, available) : undefined;
     if (!target || !move)
       return `${line}${elsewhere} No network of yours can cover a move to ${target ?? "a network this service accepts"} either, so if no equivalent service fits, tell the owner plainly that this service is sold only on ${target ?? "networks you do not hold"} and ask them to add USDC there.`;
     const cost = `about $${MOVE_FEE_ESTIMATE_USD.toFixed(2)}`, size = `$${move.amount.toFixed(2)}`;
