@@ -10,6 +10,7 @@ import {
   releaseReservation,
   reserveBudget,
   saveArtifact,
+  spillLargeStrings,
   type ProgressEvent,
   type SessionState,
   type ToolResult
@@ -608,22 +609,23 @@ export class EconomyGateway {
 
     // A transport failure may have no trustworthy response body. Missing
     // receipt metadata occurs after a real response, so preserve that body.
-    // Media leaves the process for an artifact and whatever text is left is
-    // capped, before this body reaches the tool result, the saved artifact,
-    // the run journal and the event details.
-    if (result.data) result.data = await boundResponse(session, result.data);
+    // Media leaves the process for an artifact first. The saved artifact keeps
+    // the whole text answer; the tool result, the run journal and the event
+    // details carry it bounded, a long string as its head, its tail and the
+    // file that holds all of it (w152: a large HTML body reached the model
+    // cut, and the artifact itself was cut at 128k characters).
+    if (result.data) result.data = await extractMedia(session, result.data);
     // Nothing to keep when the seller never answered: a refusal before the
     // call (the hosted gateway's `service_unreliable`, a rail it cannot pay)
     // has no status and no body, and saving it left an empty `{}` file among
     // the owner's files as if it were a receipt. Any real answer is kept,
     // errors included.
     const answered = result.status !== undefined || result.data !== undefined;
-    const artifact = result.ambiguityReason === "transport" || !answered ? undefined : await saveArtifact(
-      session,
-      `service-calls/${Date.now()}-${slugUrl(endpoint)}.json`,
-      JSON.stringify({ status: result.status, body: result.data }, null, 2),
-      { endpoint, method }
-    );
+    const artifact = result.ambiguityReason === "transport" || !answered ? undefined
+      : await saveResponseArtifact(session, endpoint, method, result.status, result.data);
+    // Follow-up tokens and collect handles are read from the whole (capped) answer.
+    const whole = result.data === undefined ? undefined : capStrings(result.data, MAX_EXTERNAL_STRING_CHARS);
+    if (result.data) result.data = await boundText(session, result.data);
 
     const purchaseId = newPurchaseId();
     const railUsed = result.payment?.rail ?? inspection.rail;
@@ -714,8 +716,8 @@ export class EconomyGateway {
               ].join(" ")
       };
     }
-    const followUp = result.ok && paid ? await this.keepFollowUp(target, method, result.data, purchaseId) : undefined;
-    const collect = result.ok ? await this.registerCollect(target, { ...inspection, ...(purpose ? { purpose } : {}) }, result.data) : undefined;
+    const followUp = result.ok && paid ? await this.keepFollowUp(target, method, whole, purchaseId) : undefined;
+    const collect = result.ok ? await this.registerCollect(target, { ...inspection, ...(purpose ? { purpose } : {}) }, whole) : undefined;
     const reviewable = paid && supportedRail && !result.callerError && crowdcode;
     return {
       ok: result.ok,
@@ -801,9 +803,9 @@ export class EconomyGateway {
       headers: { [credential.header]: credential.value } }).catch(() => undefined);
     // Only a real answer counts; a 402 means the token no longer unlocks it.
     if (!result?.ok || result.status === 402 || result.data === undefined) return undefined;
-    const data = await boundResponse(this.options.session, result.data);
-    const artifact = await saveArtifact(this.options.session, `service-calls/${Date.now()}-${slugUrl(url)}.json`,
-      JSON.stringify({ status: result.status, body: data }, null, 2), { endpoint: url, method });
+    const whole = await extractMedia(this.options.session, result.data);
+    const artifact = await saveResponseArtifact(this.options.session, url, method, result.status, whole);
+    const data = await boundText(this.options.session, whole);
     await appendLedgerEntry(this.options.session.ledgerPath, {
       session_id: this.options.session.sessionId, type: "service_call", resource_url: url, method,
       quoted_cost_cents: 0, charged_cost_cents: 0, status: "ok", approval_mode: this.options.session.approvalMode,
@@ -1055,7 +1057,29 @@ export class EconomyGateway {
  * the same thing again.
  */
 export async function boundResponse(session: SessionState, data: unknown): Promise<unknown> {
-  return capStrings(await extractMedia(session, data), MAX_EXTERNAL_STRING_CHARS);
+  return boundText(session, await extractMedia(session, data));
+}
+
+/**
+ * A response's text, bounded without losing any of it: a string longer than
+ * the model is shown is written whole to `context/outputs/` and replaced by
+ * its head, its tail and that file's path, and anything still over the cap
+ * is capped. The paths ride in the strings themselves, so the seller's own
+ * JSON keeps its shape.
+ */
+export async function boundText(session: SessionState, data: unknown): Promise<unknown> {
+  const spilled = await spillLargeStrings(session, data, "response", { listFiles: false }).catch(() => ({ data }));
+  return capStrings(spilled.data, MAX_EXTERNAL_STRING_CHARS);
+}
+
+/** Past this a receipt keeps the bounded body: artifact storage takes 25 MB a file. */
+const RESPONSE_ARTIFACT_MAX_CHARS = 20 * 1024 * 1024;
+
+/** The receipt of one call to a service: its status and its whole answer (`service-calls/`). */
+async function saveResponseArtifact(session: SessionState, endpoint: string, method: string, status: number | undefined, body: unknown) {
+  let text = JSON.stringify({ status, body }, null, 2);
+  if (text.length > RESPONSE_ARTIFACT_MAX_CHARS) text = JSON.stringify({ status, body: capStrings(body, MAX_EXTERNAL_STRING_CHARS) }, null, 2);
+  return saveArtifact(session, `service-calls/${Date.now()}-${slugUrl(endpoint)}.json`, text, { endpoint, method });
 }
 
 /** GET and HEAD send a flat object's fields as query parameters instead of a body. */

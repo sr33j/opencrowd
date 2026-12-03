@@ -901,21 +901,31 @@ describe("external response bodies", () => {
     expect(saved).not.toContain("UklGR");
   });
 
-  it("truncates a large non-media string instead of copying it into the result", async () => {
-    const blob = "Q".repeat(3 * 1024 * 1024);
+  it("bounds a large non-media string in the result and keeps all of it on disk (w152)", async () => {
+    // A 3 MB body: the model is shown a bounded head and tail, and the whole
+    // text is in the file the result names and in the call's receipt. On
+    // 2026-11-22 a large HTML body reached the model cut, and the receipt was
+    // cut at 128k characters too, so the rest was nowhere.
+    const blob = "Q".repeat(3 * 1024 * 1024 - 3) + "END";
     const agentcash = new MockAgentCashAdapter({
       fetchResults: { [ENDPOINT]: { ok: true, ambiguous: false, status: 200, authMode: "paid",
         data: { embedding: blob },
         payment: { paidUsd: 0.01, rail: "x402-base", reference: "0xmockblob", payTo: "0xmockpayee" } } }
     });
-    const { gateway } = await setup({ agentcash });
+    const { gateway, session } = await setup({ agentcash });
     await inspect(gateway);
 
     const result = await gateway.execute("call_paid_service", { url: ENDPOINT, method: "POST", body: { q: "x" }, max_cost_cents: 5 });
 
-    const embedding = (result.data as { data?: { embedding?: string } }).data?.embedding ?? "";
-    expect(embedding.length).toBeLessThan(200_000);
-    expect(embedding).toContain("[truncated ");
+    const data = result.data as { artifact_path?: string; data?: { embedding?: string } };
+    const embedding = data.data?.embedding ?? "";
+    expect(embedding.length).toBeLessThan(20_000);
+    expect(embedding.endsWith("END")).toBe(true);
+    const file = /context\/outputs\/\S+\.txt/.exec(embedding)?.[0];
+    expect(file).toBeDefined();
+    expect(await readFile(join(session.sessionDir, file!), "utf8")).toBe(blob);
+    const receipt = JSON.parse(await readFile(join(session.sessionDir, data.artifact_path!), "utf8")) as { body: { embedding: string } };
+    expect(receipt.body.embedding).toBe(blob);
   });
 
   it("bounds an unpaid read the same way as a paid call", async () => {

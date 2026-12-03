@@ -1,6 +1,6 @@
 import { checkAction, newPolicyState } from "./action-policy.js";
 import { capStrings, captureDetail, DeadlineExceeded, InputTrail, MAX_EXTERNAL_STRING_CHARS, MAX_REASONING_CHARS, scrubText, stripReasoning, withDeadline } from "@opencrowd/protocol";
-import { beginQuery, SpendingDeclined } from "@opencrowd/core";
+import { beginQuery, SpendingDeclined, stopShellJobs } from "@opencrowd/core";
 import { readFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -14,7 +14,7 @@ import {
 } from "@opencrowd/protocol";
 import type { EconomyGateway } from "@opencrowd/economy";
 import { repairToolPairs } from "./tool-pairs.js";
-import { capToolResult, runAgentTaskDetailed, type DynamicToolDefinition, type LlmProvider, type LoopCheckpoint, type ToolCallContext, type ToolExecutor } from "./index.js";
+import { capToolResult, runAgentTaskDetailed, spillToolResult, type DynamicToolDefinition, type LlmProvider, type LoopCheckpoint, type ToolCallContext, type ToolExecutor } from "./index.js";
 import { hostedDynamicTools } from "./hosted-economy.js";
 import { toolDeadlineError, toolDeadlineMs } from "./tool-deadlines.js";
 import { loadKnowledgeTree, renderCapabilityIndex, type KnowledgeOptions, type LiveTreeOptions } from "./knowledge.js";
@@ -388,7 +388,8 @@ export class MachineWorker {
           if (saved?.approvalPending && name === "call_paid_service" && economy)
             await economy.execute("inspect_paid_service", { url: args.url, method: args.method, sample_body: args.body });
           const refused = checkAction(actionPolicy, policyState, name, args);
-          output = refused ? { ok: false, error: refused } : capToolResult(await this.withinDeadline(wireName, invoke));
+          // A long output is written whole to the session before the cap (w152).
+          output = refused ? { ok: false, error: refused } : capToolResult(await spillToolResult(session, name, await this.withinDeadline(wireName, invoke)));
           // Keep durable tool diagnostics consistent with what the model sees.
           if (financialState && name === "get_budget_status") output = { ok: true, data: latestFinancialState };
           if (financialState && name === "complete_session" && output.ok && output.data && typeof output.data === "object")
@@ -408,7 +409,9 @@ export class MachineWorker {
         await this.emit("tool.finished", { toolCallId: id, toolName: wireName, status: output.ok ? "ok" : "error",
           error: output.error ? scrubText(output.error) : undefined, durationMs: Date.now() - started,
           turn: run.checkpoint?.turn ?? 0, details: captureDetail({ output }) }, runId, run.commandId);
-        if (name === "save_file" && output.ok) await this.emit("artifact.created", {
+        // A file written in parts is announced once, when its first part creates it.
+        const appended = args.append === true && (output.data as { created?: unknown } | undefined)?.created !== true;
+        if (name === "save_file" && output.ok && !appended) await this.emit("artifact.created", {
           artifactId: id, name: String(args.path), path: String(args.path).replace(/^artifacts\//, "")
         }, runId, run.commandId);
         return output;
@@ -655,6 +658,8 @@ export class MachineWorker {
   }
 
   private async finish(runId: string, run: DurableRun, outcome: RunOutcome, summary: string): Promise<void> {
+    // A run's background shell jobs end with it; a run that waits keeps them.
+    if (!isWaiting(outcome)) await stopShellJobs(run.sessionId).catch(() => undefined);
     await this.mutate(() => {
       run.outcome = outcome; run.summary = summary; run.checkpointId = randomUUID();
       if (!isWaiting(outcome) && this.state.activeRunId === runId) this.state.activeRunId = undefined;
