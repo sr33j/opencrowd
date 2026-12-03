@@ -558,6 +558,22 @@ describe("ledger CSV round-trip", () => {
   });
 });
 
+describe("vault_request's schema (w153)", () => {
+  // minimax-m2.7 sent `headers: {}` on all 20 of its vault_request calls: an
+  // object with no declared properties is one it never fills. It reported
+  // that the vault refuses Authorization headers.
+  it("names the authorization header, so a model that fills only declared fields can write one, and still takes any other header", () => {
+    const headers = openCrowdToolDefinition("vault_request").parameters.properties!.headers!;
+    expect(headers.properties).toHaveProperty("authorization.type", "string");
+    expect(headers.additionalProperties).toEqual({ type: "string" });
+    // Identifier-safe names only: a seller may refuse a dashed property name.
+    expect(Object.keys(headers.properties!).every((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name))).toBe(true);
+  });
+  it("lets request_secret say where the owner gets a key", () => {
+    expect(openCrowdToolDefinition("request_secret").parameters.properties).toHaveProperty("key_url.type", "string");
+  });
+});
+
 describe("tool input summaries", () => {
   it("surfaces identifiers only and never file contents or secret values", () => {
     expect(summarizeToolInput("run_shell", { command: "x".repeat(500), cwd: "/tmp" })).toEqual({ command: "x".repeat(200) });
