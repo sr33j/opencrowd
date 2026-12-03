@@ -32,6 +32,12 @@ export interface ContextState {
    */
   outputTokens?: number;
   /**
+   * The largest cap the wallet was found to hold when a raised turn paused
+   * for funds (`fittedOutputTokens`). A later cut-off is not raised past it
+   * until a turn is not cut off.
+   */
+  affordableOutputTokens?: number;
+  /**
    * The share of the last turn's input the seller served from its prompt
    * cache. What a long history costs depends on it entirely, so the cost
    * trigger is set from what the cache actually did rather than from hope.
