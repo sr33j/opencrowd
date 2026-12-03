@@ -18,6 +18,7 @@ import {
   listArtifacts,
   loadConfig,
   openCrowdToolDefinition,
+  TOOL_NAMES,
   summarizeToolInput,
   readAgentCashSolanaAddress,
   readAgentCashWallet,
@@ -667,6 +668,26 @@ describe("ledger CSV round-trip", () => {
       notes
     });
     expect(rows[1]).toMatchObject({ resource_url: "https://svc.example/api/second", notes: "plain" });
+  });
+});
+
+describe("vault_request's schema (w153)", () => {
+  // minimax-m2.7 sent `headers: {}` on all 20 of its vault_request calls: an
+  // object with no declared properties is one it never fills. It reported
+  // that the vault refuses Authorization headers.
+  it("names the authorization header, so a model that fills only declared fields can write one, and still takes any other header", () => {
+    const headers = openCrowdToolDefinition("vault_request").parameters.properties!.headers!;
+    expect(headers.properties).toHaveProperty("authorization.type", "string");
+    expect(headers.additionalProperties).toEqual({ type: "string" });
+    // Identifier-safe names only: a seller may refuse a dashed property name.
+    expect(Object.keys(headers.properties!).every((name) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name))).toBe(true);
+  });
+  it("keeps every tool's description within the 2,000 characters CrowdCode's gateway accepts", () => {
+    // A longer one fails every hosted model call: "tools.5.description must be at most 2000 characters".
+    for (const name of TOOL_NAMES) expect(openCrowdToolDefinition(name).description.length, name).toBeLessThanOrEqual(2000);
+  });
+  it("lets request_secret say where the owner gets a key", () => {
+    expect(openCrowdToolDefinition("request_secret").parameters.properties).toHaveProperty("key_url.type", "string");
   });
 });
 
