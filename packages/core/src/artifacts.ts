@@ -1,10 +1,10 @@
 import { appendFile, mkdir, readFile, readdir, stat } from "node:fs/promises";
 import type { Dirent } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ArtifactRecord, SessionState } from "./types.js";
 import { appendLedgerEntry } from "./ledger.js";
 import { assertPathId, atomicWrite, containedPath, runtimeFileMode } from "./paths.js";
-import { JOBS_DIR, modelStringLimit, OUTPUTS_DIR } from "./outputs.js";
+import { ARCHIVE_SEARCH, CONTEXT_DIR, modelStringLimit, TRANSCRIPT_DIR } from "./outputs.js";
 
 export async function saveArtifact(
   state: SessionState,
@@ -62,6 +62,8 @@ export async function readArtifact(state: SessionState, path: string): Promise<s
 /** How far into a file `read_file` looks for a NUL byte, as git does to call a file binary. */
 const BINARY_SNIFF_BYTES = 8000;
 
+type ModelRead = { content: string; content_file?: string; lines?: string; total_lines?: number } | { binary: true; path: string; bytes: number; shell_path: string; note: string };
+
 /**
  * What `read_file` returns: a text file's content, or, for a binary one (a
  * NUL byte near its start), its size and where run_shell reaches it. A
@@ -70,15 +72,14 @@ const BINARY_SNIFF_BYTES = 8000;
  *
  * `lines` reads a window of a long file: `offset` is the first line (1-based)
  * and `limit` how many. A file longer than the model is shown says where it is
- * (`content_file`), so what is left out is one read away (w152). read_file
- * also reaches the files the runtime keeps a long tool output in
- * (`context/outputs/`) and background jobs' logs (`context/jobs/`).
+ * (`content_file`), so what is left out is one read away (w152). A path under
+ * `context/` is the session's own records (`readContextForModel`).
  */
-export async function readArtifactForModel(state: SessionState, path: string, lines?: { offset: number; limit?: number }):
-  Promise<{ content: string; content_file?: string; lines?: string; total_lines?: number } | { binary: true; path: string; bytes: number; shell_path: string; note: string }> {
-  const internal = internalReadPath(path);
-  const target = internal ? await containedPath(state.sessionDir, internal) : await safeArtifactPath(state, path);
-  const shellPath = internal ?? `artifacts/${path.replace(/^\/+/, "").replace(/^artifacts\//, "")}`;
+export async function readArtifactForModel(state: SessionState, path: string, lines?: { offset: number; limit?: number }): Promise<ModelRead> {
+  return readForModel(await safeArtifactPath(state, path), path, `artifacts/${path.replace(/^\/+/, "").replace(/^artifacts\//, "")}`, lines);
+}
+
+async function readForModel(target: string, path: string, shellPath: string, lines?: { offset: number; limit?: number }): Promise<ModelRead> {
   const bytes = await readFile(target);
   if (bytes.subarray(0, BINARY_SNIFF_BYTES).includes(0))
     return { binary: true, path, bytes: bytes.length, shell_path: shellPath,
@@ -94,10 +95,79 @@ export async function readArtifactForModel(state: SessionState, path: string, li
     ...(window.join("\n").length > modelStringLimit("content") ? { content_file: shellPath } : {}) };
 }
 
-/** A path under the session's own output and job folders, which read_file may read but never write. */
-function internalReadPath(path: string): string | undefined {
-  const clean = path.replace(/^\.\//, "");
-  return clean.startsWith(`${OUTPUTS_DIR}/`) || clean.startsWith(`${JOBS_DIR}/`) ? clean : undefined;
+/**
+ * A path in the session's `context/` (tool outputs, job logs, run transcripts,
+ * compaction archives), as run_shell sees it from the session directory, or
+ * undefined for an artifact path. An absolute path inside the session
+ * directory is taken as the relative path it names.
+ *
+ * read_file used to reach only `context/outputs/` and `context/jobs/` here and
+ * put every other path under artifacts/. On 2026-12-05 a scheduled run carried
+ * a compaction pointer, "Earlier context archived at
+ * context/<sha>/transcript.jsonl", from the same conversation's earlier runs;
+ * its `rg` of that path worked, and its `read_file` of it failed with ENOENT
+ * at artifacts/context/<sha>/transcript.jsonl (run a8229642).
+ */
+export function contextReadPath(state: SessionState, path: string): string | undefined {
+  let clean = path.trim().replace(/^(\.\/)+/, "");
+  if (isAbsolute(clean)) {
+    const rel = relative(resolve(state.sessionDir), resolve(clean));
+    if (!rel || rel.startsWith("..") || isAbsolute(rel)) return undefined;
+    clean = rel.split(sep).join("/");
+  }
+  clean = clean.replace(/\/+$/, "");
+  return clean === CONTEXT_DIR || clean.startsWith(`${CONTEXT_DIR}/`) ? clean : undefined;
+}
+
+/** At most this many paths in one listing of a context/ folder. */
+const CONTEXT_LIST_LIMIT = 200;
+
+/**
+ * read_file of a `context/` path (`contextReadPath`): a file's content, or a
+ * folder's files as session-relative paths. Undefined when the session has no
+ * such path but artifacts/ does (a folder the agent named context), so the
+ * caller reads that as before. When neither has it, the error names the
+ * transcripts and archives that do exist and how to search them.
+ */
+export async function readContextForModel(state: SessionState, path: string, lines?: { offset: number; limit?: number }):
+  Promise<ModelRead | string[] | { files: string[]; truncated: true } | undefined> {
+  const root = join(state.sessionDir, CONTEXT_DIR);
+  const target = await containedPath(root, path.slice(CONTEXT_DIR.length + 1) || ".");
+  const found = await stat(target).catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
+  if (found?.isDirectory()) {
+    const files: string[] = [];
+    await walkFiles(target, state.sessionDir, files);
+    const sorted = files.map((file) => file.split(sep).join("/")).sort();
+    return sorted.length > CONTEXT_LIST_LIMIT ? { files: sorted.slice(-CONTEXT_LIST_LIMIT), truncated: true } : sorted;
+  }
+  if (found) return readForModel(target, path, path, lines);
+  const artifact = await safeArtifactPath(state, path).catch(() => undefined);
+  if (artifact && await stat(artifact).then(() => true, () => false)) return undefined;
+  throw new Error(await missingContext(state, path));
+}
+
+/** What exists under context/, for a read of a path that does not. */
+async function missingContext(state: SessionState, path: string): Promise<string> {
+  const newest = async (dir: string, pick: (entry: Dirent) => Promise<string | undefined>) => {
+    const entries = await readdir(join(state.sessionDir, dir), { withFileTypes: true }).catch(() => [] as Dirent[]);
+    const found: { path: string; at: number }[] = [];
+    for (const entry of entries) {
+      const rel = await pick(entry);
+      if (rel) found.push({ path: rel, at: (await stat(join(state.sessionDir, rel))).mtimeMs });
+    }
+    return found.sort((a, b) => a.at - b.at).map((file) => file.path);
+  };
+  const transcripts = await newest(TRANSCRIPT_DIR, async (entry) => entry.isFile() && entry.name.endsWith(".jsonl") ? `${TRANSCRIPT_DIR}/${entry.name}` : undefined);
+  const archives = await newest(CONTEXT_DIR, async (entry) => {
+    if (!entry.isDirectory() || !/^[0-9a-f]{64}$/.test(entry.name)) return undefined;
+    const rel = `${CONTEXT_DIR}/${entry.name}/transcript.jsonl`;
+    return await stat(join(state.sessionDir, rel)).then(() => rel, () => undefined);
+  });
+  const some = (paths: string[]) => paths.slice(-3).join(", ") + (paths.length > 3 ? ` and ${paths.length - 3} older` : "");
+  return `No file at ${path}. read_file and run_shell both read context/ in this session's directory (where run_shell starts). `
+    + (transcripts.length ? `Run transcripts, one JSONL file per run, every message word for word, newest last: ${some(transcripts)}. ` : `There are no run transcripts in ${TRANSCRIPT_DIR}/ yet. `)
+    + (archives.length ? `What context compactions archived: ${some(archives)}. ` : "No context compaction has archived anything in this session. ")
+    + `Search all of them at once with \`${ARCHIVE_SEARCH.replace("KEYWORD", "keyword")}\`, or list a folder with read_file (for example "${TRANSCRIPT_DIR}/").`;
 }
 
 function lineCount(text: string): number {

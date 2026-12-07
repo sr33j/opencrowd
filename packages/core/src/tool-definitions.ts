@@ -100,7 +100,7 @@ function toolDescription(name: ToolName): string {
     case "save_file":
       return "Save content as a session artifact. One call's content has to fit in one reply, so write a file longer than about 20 kB in parts: the first call without append, then each further part with append: true, in order, each part at most about 20 kB. To make a large file from data or code, generating it with run_shell is often simpler.";
     case "read_file":
-      return "Read a session artifact. A folder path (or \"\" for all of artifacts/) lists its files instead; scope=\"all\" also lists every other chat's files. Each chat with the owner has its own artifacts/ directory, but the owner's Workspace shows every chat's files: list with scope=\"all\" before you say a file the owner mentions does not exist. A long file is shown in part, with content_file and total_lines: read the rest with offset and limit (lines). It also reads a long tool output the runtime saved under context/outputs/ and a background job's log under context/jobs/.";
+      return "Read a session artifact. A folder path (or \"\" for all of artifacts/) lists its files instead; scope=\"all\" also lists every other chat's files. Each chat with the owner has its own artifacts/ directory, but the owner's Workspace shows every chat's files: list with scope=\"all\" before you say a file the owner mentions does not exist. A long file is shown in part, with content_file and total_lines: read the rest with offset and limit (lines). A path under context/ is read from the session directory, exactly as run_shell sees it: long tool outputs (context/outputs/), background job logs (context/jobs/), your run transcripts (context/transcript/) and what context compactions archived (context/<id>/).";
     case "list_files":
       return "List this chat's artifacts. Each chat with the owner has its own artifacts/ directory, but the owner's Workspace shows every chat's files: set scope=\"all\" to also list files from your other chats before you say a file the owner mentions does not exist.";
     case "run_shell":
@@ -144,7 +144,7 @@ function toolParameters(name: ToolName): JsonSchema {
       }, ["path", "content"]);
     case "read_file":
       return objectSchema({
-        path: stringSchema("Relative artifact path; a folder (ending in /) or \"\" lists files. Also context/outputs/<file> or context/jobs/<file>."),
+        path: stringSchema("Relative artifact path; a folder (ending in /) or \"\" lists files. A path under context/ (a tool output, job log, transcript or archive) is the one run_shell uses."),
         offset: integerSchema("First line to read, from 1. Use with limit to read a long file in windows."),
         limit: integerSchema("How many lines to read from offset."),
         scope: { type: "string", enum: ["chat", "all"], description: "When listing: chat (default) or all, which adds every other chat's files, each with the shell_dir to reach it from run_shell." }
