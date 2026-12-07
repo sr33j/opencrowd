@@ -526,10 +526,11 @@ export class HostedAgentCashAdapter implements AgentCashAdapter {
     if (input.transferId) return this.transferStatus(input.transferId);
     const amountAtomic = Math.round(input.amountUsd * USDC_ATOMIC_PER_USD);
     if (!Number.isSafeInteger(amountAtomic) || amountAtomic < 1) return { ok: false, error: "amount_usd is too small or too large" };
+    if (this.refusedMoves.length >= MOVE_REFUSALS_PER_RUN) return { ok: false, error: movesExhausted(this.refusedMoves) };
     const move = { from: input.from, to: input.to, amount_atomic: String(amountAtomic) };
     if (input.quoteOnly) {
       const reply = await postHostedTool(this.socket, "economy.transfer", { action: "quote", ...move }, { timeoutMs: 60_000 });
-      if (!reply.ok) return { ok: false, error: describeTransferError(reply) };
+      if (!reply.ok) return { ok: false, error: this.refused(reply) };
       const data = objectValue(reply.data) ?? {}, quote = objectValue(data.quote) ?? {}, approval = objectValue(data.approval) ?? {};
       return { ok: true, data: {
         quote: true, from: input.from, to: input.to, amount_usd: input.amountUsd, recipient: stringValue(quote.recipient),
@@ -559,7 +560,7 @@ export class HostedAgentCashAdapter implements AgentCashAdapter {
     if (!reply.ok && reply.code === "approval_required") {
       throw new RuntimePause("waiting_for_approval", operationId, "Transfer approval required. Review the move and its fee to continue.");
     }
-    if (!reply.ok) return { ok: false, error: describeTransferError(reply) };
+    if (!reply.ok) return { ok: false, error: this.refused(reply) };
     let transfer = objectValue(objectValue(reply.data)?.transfer) ?? {};
     const deadline = Date.now() + this.transferWait.totalMs;
     while (isPending(transfer) && stringValue(transfer.id) && Date.now() < deadline) {
@@ -568,6 +569,24 @@ export class HostedAgentCashAdapter implements AgentCashAdapter {
       if (next?.ok) transfer = objectValue(objectValue(next.data)?.transfer) ?? transfer;
     }
     return describeTransfer(transfer);
+  }
+
+  /**
+   * Moves control refused in this run. A refusal is about the wallet, not the
+   * amount asked: run d775a96e (2026-12-06) was told "The amount exceeds the
+   * available USDC on Base" and tried 57 moves in one run, 27 different
+   * amounts, three directions, quote and execute, every one refused the same
+   * way (w162). After `MOVE_REFUSALS_PER_RUN` the run is told to stop and say
+   * so instead of asking again. A relay that could not be reached is not a
+   * refusal and does not count.
+   */
+  private readonly refusedMoves: string[] = [];
+  private refused(reply: { error?: string; code?: string }): string {
+    const error = describeTransferError(reply);
+    if (reply.code !== "relay_unavailable") this.refusedMoves.push(error);
+    return this.refusedMoves.length >= MOVE_REFUSALS_PER_RUN
+      ? `${error}. That is ${this.refusedMoves.length} refused moves in this run, so bridge_usdc will not ask again in it: another amount or direction gets the same answer. ${CARRY_ON}`
+      : error;
   }
 
   private async transferStatus(transferId: string): Promise<McpCallResult> {
@@ -581,6 +600,11 @@ const usd = (atomic: unknown) => {
   return value === undefined ? undefined : value / USDC_ATOMIC_PER_USD;
 };
 const isPending = (transfer: Record<string, unknown>) => transfer.state === "quoted" || transfer.state === "submitted";
+/** How many refused moves a run makes before it stops trying (w162). */
+export const MOVE_REFUSALS_PER_RUN = 3;
+const CARRY_ON = "Nothing was moved. Carry on with the funds where they are, and tell the owner exactly what the refusal said.";
+const movesExhausted = (refusals: readonly string[]) =>
+  `bridge_usdc was refused ${refusals.length} times in this run and will not ask again in it. The last refusal: ${refusals.at(-1)}. ${CARRY_ON}`;
 function describeTransferError(reply: { error?: string; code?: string }): string {
   return reply.code ? `${reply.error ?? "transfer refused"} (${reply.code})` : reply.error ?? "transfer refused";
 }

@@ -161,6 +161,21 @@ describe("purchase lifecycle", () => {
     expect(agentcash.fetchCalls[0]).toMatchObject({ url: ENDPOINT, method: "POST", maxAmountUsd: 0.05 });
   });
 
+  it("reads a url that carries its inputs in its query string with GET when no method is named (w162)", async () => {
+    const search = `${ENDPOINT}?q=AI%20data%20center%20capex`;
+    const methodOf = async (args: Record<string, unknown>) => {
+      const { gateway, agentcash } = await setup();
+      expect((await gateway.execute("call_paid_service", args)).ok).toBe(true);
+      return agentcash.fetchCalls[0]!.method;
+    };
+    expect(await methodOf({ url: search })).toBe("GET");
+    // With a body, or without a query string, the default is still POST; a named method always wins.
+    expect(await methodOf({ url: ENDPOINT, body: { q: "x" } })).toBe("POST");
+    expect(await methodOf({ url: search, body: { page: 2 } })).toBe("POST");
+    expect(await methodOf({ url: ENDPOINT })).toBe("POST");
+    expect(await methodOf({ url: search, method: "POST" })).toBe("POST");
+  });
+
   it("records claimed payment without a settlement receipt as unknown, never paid_success", async () => {
     const agentcash = new MockAgentCashAdapter({
       defaultFetchResult: {

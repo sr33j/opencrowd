@@ -503,7 +503,12 @@ export class EconomyGateway {
     // three job pages sent them as POSTs because POST was the default (SRI-166).
     const inspections = await this.loadInspections();
     const inspectedMethods = [...new Set([...inspections.values()].filter((i) => sameEndpoint(i.endpoint, endpoint)).map((i) => i.method))];
-    const method = (stringArg(args.method) ?? (asked !== endpoint ? "GET" : inspectedMethods.length === 1 ? inspectedMethods[0] : "POST")).toUpperCase();
+    // A URL that carries its inputs in its query string, sent with no body, is
+    // a read. Once w150 dropped the inspect step nothing knew Drip's search
+    // was GET: the silent POST got HTTP 405, and the agent bought a $0.005
+    // search elsewhere for a free one (nightly two_rail_seller, 2026-12-06, w162).
+    const read = args.body === undefined && /\?[^#]*=/.test(endpoint);
+    const method = (stringArg(args.method) ?? (asked !== endpoint ? "GET" : inspectedMethods.length === 1 ? inspectedMethods[0] : read ? "GET" : "POST")).toUpperCase();
     // GET carries its inputs in the query string: a body on GET fails before payment.
     const { url: target, body } = requestFor(endpoint, method, args.body);
     // No inspection is required (w150): this call gets the seller's quote
@@ -1452,7 +1457,7 @@ const GATEWAY_TOOL_DEFINITIONS: GatewayToolDefinition[] = [
       type: "object",
       properties: {
         url: { type: "string", description: "Endpoint URL, as a search or the seller lists it" },
-        method: { type: "string", description: "HTTP method. Default: the method the search or an inspection listed, else POST" },
+        method: { type: "string", description: "HTTP method. Default: the method the search or an inspection listed, else GET for a url with a query string and no body, else POST" },
         body: { description: "Request inputs as the seller's schema lists them; for GET they are sent as query parameters" },
         max_cost_cents: { type: "integer", minimum: 1, description: "Optional: the most you will pay for this call, in cents; a quote at or below it is paid. Without it the owner's spending rules decide." },
         wait: { type: "boolean", description: "For a job's collect step (url job:…): false polls once instead of waiting for the job to finish (default true)." },
