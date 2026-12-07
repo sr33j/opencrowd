@@ -48,6 +48,12 @@ export interface WireToolCall {
 export interface WireMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
+  /**
+   * Offsets into `content`, each the end of a part to cache (SRI-242): the
+   * runtime marks the system message's stable start. A provider that sends a
+   * model which caches only where asked (Claude) puts a cache point at each.
+   */
+  cachePoints?: number[];
   toolCallId?: string;
   toolCalls?: WireToolCall[];
 }
@@ -441,7 +447,8 @@ export class OpenRouterProvider implements TypedLlmProvider {
       tool_choice: request.tools.length > 0 ? "auto" : undefined,
       // Returned usage/cost/cache accounting; no separate balance query.
       usage: { include: true },
-      ...(request.maxOutputTokens ? { max_tokens: request.maxOutputTokens } : {})
+      ...(request.maxOutputTokens ? { max_tokens: request.maxOutputTokens } : {}),
+      ...(request.model.startsWith("anthropic/") ? anthropicCaching(request.messages) : {})
     };
     const timeout = this.options.timeoutMs ?? 600_000;
     const response = await (this.options.fetchImpl ?? fetch)(`${this.baseUrl}/chat/completions`, {
@@ -466,6 +473,43 @@ export class OpenRouterProvider implements TypedLlmProvider {
     }
     return parseChatCompletionResponse(parsed);
   }
+}
+
+/** Anthropic takes four cache points in a request, and the top-level marker is one. */
+const MAX_CACHE_POINTS = 3;
+
+/**
+ * What a Claude call through OpenRouter adds to be cached (SRI-247), the
+ * same as the hosted gateway's `openRouterBody`. Anthropic caches only where
+ * asked; every other lab caches by itself and is sent nothing.
+ *
+ * - A top-level `cache_control` caches the conversation so far on every
+ *   turn, so call 2 onwards reads its prefix at a tenth of the input price.
+ * - A cache point at each of the system message's `cachePoints` (at its end
+ *   when none are marked) caches tools and system prompt across sessions,
+ *   so a new session's first call reads them from the last one.
+ */
+function anthropicCaching(messages: WireMessage[]): Record<string, unknown> {
+  let left = MAX_CACHE_POINTS;
+  const wire = messages.map((message) => {
+    const sent = toWireChatMessage(message);
+    if (message.role !== "system" || !left) return sent;
+    const points = message.cachePoints?.length ? message.cachePoints : [message.content.length];
+    const parts: { type: "text"; text: string; cache_control?: { type: "ephemeral" } }[] = [];
+    let start = 0;
+    // A point out of order, repeated or past the end is ignored, so a mark
+    // never splits text wrongly or makes an empty part.
+    for (const point of points) {
+      if (!left || point <= start || point > message.content.length) continue;
+      parts.push({ type: "text", text: message.content.slice(start, point), cache_control: { type: "ephemeral" } });
+      start = point;
+      left -= 1;
+    }
+    if (!parts.length) return sent;
+    if (start < message.content.length) parts.push({ type: "text", text: message.content.slice(start) });
+    return { ...sent, content: parts };
+  });
+  return { messages: wire, cache_control: { type: "ephemeral" } };
 }
 
 export function isProviderId(value: unknown): value is ProviderId {
