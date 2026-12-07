@@ -534,7 +534,7 @@ export async function compactContext(session: SessionState, messages: LlmMessage
   // The newest answer the owner was given, and the request it answered, go
   // last of all: it is the chat's current understanding, and the line that
   // corrects every older one. Oldest first, it would go before the
-  // housekeeping every hosted answer is followed by (the reflection prompt,
+  // housekeeping a hosted answer is followed by (a short-run question,
   // complete_session and its result), which no later question is about.
   const latestAt = latest ? list.indexOf(latest) : list.length;
   let answerAt = -1;

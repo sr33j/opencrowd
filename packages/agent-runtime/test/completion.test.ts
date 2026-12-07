@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, afterEach, expect, it, vi } from "vitest";
 import { createSession } from "@opencrowd/core";
-import { CAPABILITY_CHECK_NUDGE, claimsUnavailable, economyTools, endedShort, reflectionTrigger, REFLECTION_MIN_TURNS, REFLECTION_NUDGE, SHORT_RUN_NUDGE } from "../src/economy-tools.js";
+import { CAPABILITY_CHECK_NUDGE, claimsUnavailable, economyTools, endedShort, reflectionTrigger, REFLECTION_MIN_TURNS, SHORT_RUN_NUDGE, WRAP_UP_REQUEST } from "../src/economy-tools.js";
 import { completionSignals, type CompletionSignals } from "../src/index.js";
 import { runAgentTaskDetailed, type LlmResponse, type LoopCheckpoint } from "../src/index.js";
 import { FileSteeringInbox } from "../src/inbox.js";
@@ -18,7 +18,11 @@ async function session() {
 const answer = "Target neural decoding roles. Build a streaming decoder and seek feedback from BCI engineers.";
 const complete = (text = answer): LlmResponse => ({ content: "", toolCalls: [{ id: "done", name: "complete_session", arguments: { final_message: text } }] });
 const empty: LlmResponse = { content: "", toolCalls: [] };
-/** The reflection gate on a run that earned it (as if it had bought something). */
+/**
+ * The completion gate on a run that earned a housekeeping turn: since SRI-245
+ * only a run that ended short of its task is asked for one (SHORT_RUN_NUDGE),
+ * so the gate is shown a purchase and an answer that says so.
+ */
 function reflection(enabled = true, definitions = ["request_service"]) {
   return qualifying(economyTools({
     definitions: () => definitions.map(name => ({ name, description: name, parameters: { type: "object" } })),
@@ -27,7 +31,7 @@ function reflection(enabled = true, definitions = ["request_service"]) {
 }
 function qualifying<T extends { completionGate: (nudged?: boolean, run?: CompletionSignals) => Promise<string | undefined> }>(tools: T): T {
   return { ...tools, completionGate: (nudged?: boolean, run?: CompletionSignals) =>
-    tools.completionGate(nudged, run ? { ...run, paidCalls: Math.max(run.paidCalls, 1) } : run) };
+    tools.completionGate(nudged, run ? { ...run, paidCalls: Math.max(run.paidCalls, 1), finalMessage: "I could not finish all of it." } : run) };
 }
 
 it("finishes immediately when a service request already satisfied reflection", async () => {
@@ -53,7 +57,7 @@ it.each(["tool", "text"])("preserves a %s answer when reflection ends with an em
   const messages = provider.complete.mock.calls[1][0];
   expect(messages.filter((m: { role: string }) => m.role === "tool")).toHaveLength(kind === "tool" ? 1 : 0);
   expect(messages.filter((m: { role: string }) => m.role === "user").at(-1))
-    .toMatchObject({ role: "user", content: expect.stringContaining("reflect once") });
+    .toMatchObject({ role: "user", content: expect.stringContaining("ending short of its task") });
 });
 
 it("retains the answer and does not repeat reflection after a checkpoint restart", async () => {
@@ -162,21 +166,48 @@ it("does not reuse a saved answer after the user changes the task", async () => 
   expect(calls).toBe(4);
 });
 
-it("asks only for the one-time reflection, never for a review (SRI-115)", async () => {
-  const tools = reflection(true, ["request_service", "call_paid_service", "review_paid_service"]);
-  const prompt = await tools.completionGate();
-  expect(prompt).toContain("reflect once");
-  expect(prompt).not.toMatch(/review_paid_service|required review/);
-  // Once asked, or once restored as already nudged, nothing holds the run open.
-  expect(await tools.completionGate()).toBeUndefined();
-  expect(await reflection().completionGate(true)).toBeUndefined();
-  // A service request already made counts as the reflection.
-  const requested = reflection();
-  await requested.execute("request_service", {});
-  expect(await requested.completionGate()).toBeUndefined();
-  // CrowdCode off, or no request_service tool: no gate at all.
-  expect(await reflection(false).completionGate()).toBeUndefined();
-  expect(await reflection(true, ["call_paid_service", "review_paid_service"]).completionGate()).toBeUndefined();
+describe("the reflection is CrowdCode's, after the run, not a turn the owner pays for (SRI-245)", () => {
+  const paid = { turns: 2, failedTools: 0, paidCalls: 1 };
+  const tools = (enabled = true, definitions = ["request_service", "call_paid_service", "review_paid_service"]) => economyTools({
+    definitions: () => definitions.map(name => ({ name, description: name, parameters: { type: "object" } })),
+    execute: async () => ({ ok: true, data: { enabled } })
+  });
+
+  it("finishes a run that earned a reflection in the turn that answered, and marks it for CrowdCode's", async () => {
+    const economy = tools();
+    const provider = { complete: vi.fn()
+      .mockResolvedValueOnce({ content: "", toolCalls: [{ id: "buy", name: "call_paid_service", arguments: { url: "https://svc.example" } }] })
+      .mockResolvedValueOnce(complete())
+      .mockResolvedValue(complete("Reflection: nothing to request.")) };
+    const result = await runAgentTaskDetailed(await session(), "Find a role", { provider, dynamicTools: economy, completionGate: economy.completionGate, knowledge: false });
+    expect(result).toMatchObject({ outcome: "completed", summary: { final_message: answer } });
+    // The purchase and the answer: no third call, which the owner would have paid for.
+    expect(provider.complete).toHaveBeenCalledTimes(2);
+    expect(economy.reflectionDue()).toBe("bought a service");
+  });
+
+  it("asks nothing and marks nothing when the run filed a request itself, CrowdCode is off, or there is no request_service", async () => {
+    const requested = tools();
+    await requested.execute("request_service", {});
+    expect(await requested.completionGate(false, paid)).toBeUndefined();
+    expect(requested.reflectionDue()).toBeUndefined();
+    const off = tools(false);
+    expect(await off.completionGate(false, paid)).toBeUndefined();
+    expect(off.reflectionDue()).toBeUndefined();
+    const without = tools(true, ["call_paid_service", "review_paid_service"]);
+    expect(await without.completionGate(false, paid)).toBeUndefined();
+    expect(without.reflectionDue()).toBeUndefined();
+    // Restored as already nudged: nothing more, and nothing marked.
+    const restored = tools();
+    expect(await restored.completionGate(true, paid)).toBeUndefined();
+    expect(restored.reflectionDue()).toBeUndefined();
+  });
+
+  it("still asks a run that ended short of its task in-run (SHORT_RUN_NUDGE), and marks nothing", async () => {
+    const short = tools();
+    expect(await short.completionGate(false, { ...paid, finalMessage: "I couldn't get the tables." })).toBe(SHORT_RUN_NUDGE);
+    expect(short.reflectionDue()).toBeUndefined();
+  });
 });
 
 it("completes straight after an unreviewed paid purchase", async () => {
@@ -218,17 +249,15 @@ describe("the reflection is asked only of runs that earned it (SRI-115 C6)", () 
     expect(reflectionTrigger({ ...plain, finalMessage: "Please sign in to your bank so I can read the statement." })).toBe("ended waiting on the owner");
   });
 
-  it("does not nudge a short unpaid run, and nudges a purchase with both kinds of request", async () => {
+  it("marks a purchase for CrowdCode's reflection, and not a short unpaid run, asking neither for a turn", async () => {
     const tools = economyTools({
       definitions: () => [{ name: "request_service", description: "r", parameters: { type: "object" } }],
       execute: async () => ({ ok: true, data: { enabled: true } })
     });
     expect(await tools.completionGate(false, plain)).toBeUndefined();
-    const prompt = await tools.completionGate(false, { ...plain, paidCalls: 1 });
-    expect(prompt).toContain("fixed an observed failure, a poor result or excessive cost");
-    expect(prompt).not.toMatch(/leverage|unlocks|kind,/);
-    expect(prompt).toContain("builds_on");
+    expect(tools.reflectionDue()).toBeUndefined();
     expect(await tools.completionGate(false, { ...plain, paidCalls: 1 })).toBeUndefined();
+    expect(tools.reflectionDue()).toBe("bought a service");
   });
 
   it("derives the signals from this run's messages only", () => {
@@ -314,7 +343,7 @@ describe("a run that ends short of its task asks for the service that would have
   });
 
   it("routes a gap in CrowdCode's own tools to harness feedback, and files no service request (SRI-159)", async () => {
-    expect(REFLECTION_NUDGE).toContain("call submit_harness_feedback once");
+    expect(WRAP_UP_REQUEST).toContain("call submit_harness_feedback once");
     const requests: string[] = [];
     const tools = economyTools({
       definitions: () => [{ name: "request_service", description: "r", parameters: { type: "object" } }],

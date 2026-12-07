@@ -862,9 +862,9 @@ export interface AgentRunOptions {
   prices?: ModelPrices;
   /**
    * Session-completion gate: returns a blocking reason (e.g. the CrowdCode
-   * reflection) or undefined. The loop refuses to complete while it
+   * short-run question, SHORT_RUN_NUDGE) or undefined. The loop refuses to complete while it
    * blocks, nudging the model once before stopping deterministically.
-   * alreadyNudged survives checkpoint replay so optional reflection is not repeated.
+   * alreadyNudged survives checkpoint replay so an optional question is not repeated.
    * run describes this run so far, so a gate can ask only when it is worth a turn.
    */
   completionGate?: (alreadyNudged?: boolean, run?: CompletionSignals) => Promise<CompletionGateResult>;
@@ -1220,7 +1220,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
   let completionNudges = options.resume?.completionNudges ?? 0;
   let pendingFinalMessage = options.resume?.pendingFinalMessage;
   // Once a completion gate holds a finished answer, the extra turn it buys is
-  // housekeeping (the CrowdCode reflection). Its closing words
+  // housekeeping (the CrowdCode short-run question). Its closing words
   // must never become the answer the owner reads.
   let finalAnswerHeld = options.resume?.finalAnswerHeld ?? false;
   let answerNudges = options.resume?.answerNudges ?? 0;

@@ -301,7 +301,14 @@ export const RunFinishedEventSchema = z.looseObject({
     /** How often this run read its hosted financial state, and how long that took (w124). Diagnostic. */
     moneyReads: z.looseObject({ reads: z.int().nonnegative(), ms: z.number().nonnegative(), maxMs: z.number().nonnegative() }).optional(),
     /** The knowledge tree this run's prompt was built from; absent when it read none (chat-only, no paid tools). */
-    knowledge: RunKnowledgeSchema.optional()
+    knowledge: RunKnowledgeSchema.optional(),
+    /**
+     * A completed run that earned a reflection on which services would have
+     * helped, and why ("bought a service", "a tool failed"…). CrowdCode runs
+     * it after the run and pays for it itself; the run took no turn for it
+     * (SRI-245).
+     */
+    reflection: z.looseObject({ trigger: z.string().min(1).max(100) }).optional()
   })
 });
 
