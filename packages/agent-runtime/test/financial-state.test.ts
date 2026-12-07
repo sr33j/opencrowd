@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { afterEach, expect, it } from "vitest";
 import { createSession } from "@opencrowd/core";
 import { atomicUsdc, type FinancialState } from "@opencrowd/protocol";
-import { runAgentTaskDetailed, type LoopCheckpoint } from "../src/index.js";
+import { runAgentTaskDetailed, type LlmMessage, type LoopCheckpoint } from "../src/index.js";
 import { usd } from "../src/money-line.js";
 
 const roots: string[] = [];
@@ -26,17 +26,20 @@ function state(inference = 0n, services = 0n): FinancialState {
 
 it("refreshes model and service spending, replaces local budgets and keeps one authoritative snapshot", async () => {
   let inference = 0n, services = 0n, calls = 0;
+  let owner: LlmMessage | undefined;
   const result = await runAgentTaskDetailed(await session(), "Build a paid utility for me", {
     hosted: true, runId, financialState: async () => state(inference, services), knowledge: false,
     dynamicTools: { definitions: [{ name: "call_paid_service", description: "test", parameters: {} }],
       execute: async () => { services += 50_000n; return { ok: true }; } },
     provider: { complete: async messages => {
-      // One money line per request, on the newest message only: a note on
-      // the latest user message, or the latest tool result's own `money`.
+      // The current figure is on the newest message: a note on the latest
+      // user message, or the latest tool result's own `money`. The owner's
+      // message keeps the note it was first sent with, unchanged (SRI-241).
       const last = messages.at(-1)!;
       const line: string = last.role === "user" ? last.content : JSON.parse(last.content).money;
       expect(line).toContain(`this run spent ${usd(Number(atomicUsdc(inference + services)))}`);
-      expect(messages.filter(m => m.role === "user").every(m => m === last || !m.content.includes("Money: "))).toBe(true);
+      owner ??= last;
+      expect(messages.filter(m => m.role === "user")).toEqual([owner]);
       expect(messages[0].content).toContain("You operate this service for its owner.");
       expect(messages[0].content).toContain("Inference and paid tools debit its USDC wallet.");
       if (calls === 1) {

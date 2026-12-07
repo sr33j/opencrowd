@@ -8,7 +8,7 @@ import { atomicUsdc, costTriggerTokens, CONTEXT_MIN_HISTORY_TOKENS, type Financi
 import { BlockRunProvider } from "../src/blockrun.js";
 import { X402ProxyProvider } from "../src/x402-proxy.js";
 import { normalizeUsage } from "../src/providers.js";
-import { compactContext, completeWithContext, type ContextState } from "../src/context.js";
+import { compactContext, completeWithContext, droppedLine, type ContextState } from "../src/context.js";
 import { runAgentTaskDetailed, type LlmMessage, type LoopCheckpoint } from "../src/index.js";
 
 /**
@@ -31,41 +31,68 @@ const financial = (spent: bigint): FinancialState => ({
     reserved_usdc: "0.000000", budget_limit_usdc: "1.000000", remaining_budget_usdc: atomicUsdc(1_000_000n - spent),
     per_call_approval_threshold_usdc: "0.100000", approval_mode: "auto" } });
 
-it("keeps every turn's prefix byte-identical while the balance changes, and the snapshot out of history", async () => {
-  const calls: LlmMessage[][] = [], history: LlmMessage[] = [], checkpoints: LoopCheckpoint[] = [];
-  await runAgentTaskDetailed(await session(), "Summarise this.\n" + "Stable context.\n".repeat(400), {
+it("never changes a message once sent: each request is a byte-identical prefix of the next, while the balance changes", async () => {
+  const calls: LlmMessage[][] = [], checkpoints: LoopCheckpoint[] = [];
+  const brief = "Summarise this.\n" + "Stable context.\n".repeat(400);
+  await runAgentTaskDetailed(await session(), brief, {
     hosted: true, runId, knowledge: false,
     financialState: async () => financial(BigInt(calls.length) * 7_000n),
-    onMessage: async message => { history.push(message); },
     onCheckpoint: async checkpoint => { checkpoints.push(structuredClone(checkpoint)); },
     provider: { complete: async messages => {
       calls.push(structuredClone(messages));
       return { content: "", toolCalls: [{ id: `call-${calls.length}`,
-        name: calls.length === 1 ? "get_budget_status" : "complete_session",
-        arguments: calls.length === 1 ? {} : { final_message: "Done" } }] };
+        name: calls.length < 3 ? "get_budget_status" : "complete_session",
+        arguments: calls.length < 3 ? {} : { final_message: "Done" } }] };
     } },
   });
-  expect(calls.length).toBeGreaterThan(1);
-  // Everything before the latest user message is the prefix a seller caches;
-  // it has to be the same bytes on turn two as on turn one, however much the
-  // balance moved in between.
-  const prefix = calls[0].slice(0, -1);
-  expect(JSON.stringify(calls[1].slice(0, prefix.length))).toBe(JSON.stringify(prefix));
+  expect(calls.length).toBeGreaterThanOrEqual(3);
+  // A seller caches what it was sent. Every request after a tool call has to
+  // start with the previous request's exact bytes, the note included, or
+  // everything after the system prompt is billed again at full price (SRI-241).
+  for (let n = 1; n < calls.length; n++)
+    expect(JSON.stringify(calls[n].slice(0, calls[n - 1].length))).toBe(JSON.stringify(calls[n - 1]));
   // The snapshot rides on the owner's own message, before their words, and is
   // never a message of its own that a model could answer instead (SRI-65).
-  expect(calls[0].at(-1)).toMatchObject({ role: "user" });
-  expect(calls[0].at(-1)!.content).toMatch(/^\[Automatic note from CrowdCode, not written by the user; do not reply to it\. Money: wallet \$/);
-  expect(calls[0].at(-1)!.content.endsWith("Stable context.\n")).toBe(true);
-  // After a tool result the request is the history itself: the result already
-  // carries the snapshot read after the tool ran, so nothing at all moves.
+  const owner = calls[0].at(-1)!;
+  expect(owner).toMatchObject({ role: "user" });
+  expect(owner.content).toMatch(/^\[Automatic note from CrowdCode, not written by the user; do not reply to it\. Money: wallet \$/);
+  expect(owner.content.endsWith(`]\n\n${brief}`)).toBe(true);
+  // A compaction's digest of that message is the owner's words, not the note.
+  expect(droppedLine(owner, new Map())).toMatch(/^user: Summarise this\. Stable context\./);
+  // After a tool result no new note is added: the result already carries the
+  // snapshot read after the tool ran.
   expect(calls[1].at(-1)).toMatchObject({ role: "tool" });
   expect(JSON.parse(calls[1].at(-1)!.content).money).toContain("this run spent $0.0070 over 1 model call");
-  expect(calls[1].some(m => m.role === "user" && m.content.includes("Money: "))).toBe(false);
-  for (const messages of calls) expect(messages.some(m => m.content.startsWith("Money: "))).toBe(false);
-  expect(history.some(m => m.role === "user" && m.content.includes("Money: "))).toBe(false);
-  // It still has to be replayable: a paused payment is re-sent byte for byte.
-  expect(checkpoints.some(c => c.context?.prepared && c.context.note)).toBe(true);
-  expect(checkpoints.every(c => !c.messages.some(m => m.role === "user" && m.content.includes("Money: ")))).toBe(true);
+  expect(calls[2].filter(m => m.content.includes("Money: wallet")).length).toBe(1);
+  // A note is never a message of its own.
+  for (const messages of calls) expect(messages.some(m => m.content.startsWith("Money: ") || /^\[Automatic note[^\]]*\]$/.test(m.content))).toBe(false);
+  // What was sent is what is kept: the checkpoint that freezes a paid request
+  // holds it as sent, and so does the history the next run starts from.
+  const frozen = checkpoints.find(c => c.context?.prepared);
+  expect(frozen?.messages.at(-1)).toEqual(owner);
+  expect(checkpoints.at(-1)!.messages.slice(0, calls[0].length)).toEqual(calls[0]);
+});
+
+it("starts the next run with the previous run's messages exactly as they were sent", async () => {
+  const calls: LlmMessage[][] = [];
+  let saved: LlmMessage[] = [];
+  const options = (history?: LlmMessage[]) => ({
+    hosted: true, runId, knowledge: false, ...(history ? { history } : {}),
+    financialState: async () => financial(BigInt(calls.length) * 7_000n),
+    onCheckpoint: async (checkpoint: LoopCheckpoint) => { saved = checkpoint.messages.filter(m => m.role !== "system"); },
+    provider: { complete: async (messages: LlmMessage[]) => {
+      calls.push(structuredClone(messages));
+      return { content: "", toolCalls: [{ id: `call-${calls.length}`, name: "complete_session", arguments: { final_message: "Done" } }] };
+    } },
+  });
+  const chat = await session();
+  await runAgentTaskDetailed(chat, "First request.", options());
+  const firstRun = calls.length;
+  await runAgentTaskDetailed(chat, "Second request.", options(saved));
+  // The second run's first request resends the first run's first request
+  // byte for byte, its note included, so the seller's cache still holds it.
+  expect(JSON.stringify(calls[firstRun].slice(0, calls[0].length))).toBe(JSON.stringify(calls[0]));
+  expect(calls[firstRun].at(-1)!.content).toMatch(/^\[Automatic note from CrowdCode[^\]]*\]\n\nSecond request\.$/);
 });
 
 it("replays a 0.16.0 checkpoint's standalone snapshot exactly as it was sent", async () => {
