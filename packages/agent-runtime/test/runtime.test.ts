@@ -1352,6 +1352,32 @@ describe("completion gating", () => {
     expect(caps).toEqual([undefined, 16_384, undefined]);
   });
 
+  it("keeps a host's larger cap for every turn and raises a cut-off from it, not from 4,096 (SRI-244)", async () => {
+    // CrowdCode starts a reasoning model's run (GLM 5.3 Flash: 131,072 at most) at 16,384, which the gateway buys every turn with.
+    const root = await tempRoot();
+    const session = await createSession({ workspaceRoot: root, budgetCents: 50, approvalMode: "auto" });
+    const caps: Array<number | undefined> = [];
+    const progress: string[] = [];
+    const provider: LlmProvider = {
+      async complete(_messages, context): Promise<LlmResponse> {
+        caps.push(context?.maxOutputTokens);
+        if (caps.length === 1) return { content: "", toolCalls: [{ id: "cut", name: "save_file", arguments: { path: "index.js" } }], finishReason: "length" };
+        if (caps.length === 2) return { content: "", toolCalls: [{ id: "whole", name: "save_file", arguments: { path: "index.js", content: "export {};" } }] };
+        return { content: "", toolCalls: [{ id: "done", name: "complete_session", arguments: { final_message: "Wrote index.js." } }] };
+      }
+    };
+
+    const result = await runAgentTaskDetailed(session, "write the service's index.js in one go", {
+      provider, contextWindowTokens: 1_048_576, maxOutputTokens: 16_384, maxOutputCeilingTokens: 131_072,
+      onProgress: (event) => { if (event.message) progress.push(event.message); }
+    });
+
+    expect(result.outcome).toBe("completed");
+    // Four times the run's own cap, not the 16,384 its first call was already bought with.
+    expect(caps).toEqual([undefined, 65_536, undefined]);
+    expect(progress.some((message) => message.includes("cut off at 16,384 output tokens"))).toBe(true);
+  });
+
   it("raises a cut-off tool call's cap only up to the model's ceiling, then continues as before", async () => {
     const root = await tempRoot();
     const session = await createSession({ workspaceRoot: root, budgetCents: 50, approvalMode: "auto" });
