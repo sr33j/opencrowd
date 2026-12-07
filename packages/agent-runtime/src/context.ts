@@ -205,6 +205,8 @@ const EXTERNALIZE_MIN_CHARS = 4096;
 const EXTERNALIZE_REQUEST_MIN_CHARS = 16_384;
 /** How much of a saved message the pointer quotes, so the model knows what is in it. */
 const EXTERNALIZE_PREVIEW_CHARS = 240;
+/** What `externalize` leaves in a message's place. */
+const EXTERNALIZED = /^\[Full (?:system|user|assistant|tool) message saved verbatim to \S+\/message-\d+\.txt\. /;
 
 const oneLine = (text: string, limit = SUMMARY_MAX_CHARS) => {
   const flat = text.replace(/\s+/g, " ").trim();
@@ -388,13 +390,21 @@ export async function compactContext(session: SessionState, messages: LlmMessage
   const archivePath = relative(session.sessionDir, path).split("\\").join("/");
   const ref = (index: number) => `${relative(session.sessionDir, dir).split("\\").join("/")}/message-${index + 1}.txt`;
   const saved = new Set<number>();
+  // A message is saved to a file only when its pointer is shorter, and a
+  // pointer is never saved again: a retry compaction once turned "[Full user
+  // message saved verbatim to …/message-2.txt…]" into a pointer to a file
+  // holding that pointer, and the model grepped the file for the document it
+  // named and found nothing (cloud-context e2e, w134).
   const externalize = async (message: LlmMessage, index: number) => {
-    await atomicWrite(join(dir, `message-${index + 1}.txt`), messages[index].content);
-    saved.add(index);
+    if (EXTERNALIZED.test(message.content)) return message.content;
     // The opening words say what the file is ("Part 3 of the harbour log…"),
     // which is what lets a model know which file a later question is about.
     const preview = message.role === "user" ? ` It began: "${oneLine(messages[index].content, EXTERNALIZE_PREVIEW_CHARS)}"` : "";
-    return `[Full ${message.role} message saved verbatim to ${ref(index)}. Use rg/grep, sed/head/tail or read_file with offset and limit to read relevant portions before proceeding; do not load the entire file.${preview}]`;
+    const pointer = `[Full ${message.role} message saved verbatim to ${ref(index)}. Use rg/grep, sed/head/tail or read_file with offset and limit to read relevant portions before proceeding; do not load the entire file.${preview}]`;
+    if (pointer.length >= message.content.length) return message.content;
+    await atomicWrite(join(dir, `message-${index + 1}.txt`), messages[index].content);
+    saved.add(index);
+    return pointer;
   };
   // Whatever earlier compactions already summarised. A chat compacted twice
   // must not forget its first half just because its second half was archived.

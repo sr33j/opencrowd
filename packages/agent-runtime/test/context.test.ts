@@ -65,6 +65,24 @@ it("externalizes an oversized Unicode user message verbatim and preserves the sh
   expect(estimateContextTokens("漢".repeat(100))).toBeGreaterThan(estimateContextTokens("a".repeat(100)));
 });
 
+it("never saves a pointer as the message it points to: a retry keeps the pointer to the document itself (w134)", async () => {
+  // A retry halves the target. The pasted document was already saved to a file
+  // by the first compaction; the retry once saved that pointer to a second file,
+  // and the model grepped the second file for the document and found nothing.
+  const s = await session();
+  const doc = "Keep this document.\n" + "ordinary line\n".repeat(12000) + "LAUNCH_CODE=orchid-731\n";
+  const messages: LlmMessage[] = [{ role: "system", content: "Rules. ".repeat(3000) }, { role: "user", content: doc },
+    { role: "assistant", content: "Document received." }, { role: "user", content: "Find the launch code in the document." }];
+  await compactContext(s, messages, options(16000));
+  await compactContext(s, messages, { ...options(16000), state: { retry: 1 } });
+  for (const message of messages.filter((m) => /saved verbatim to /.test(m.content))) {
+    const file = /saved verbatim to (\S+?)\. /.exec(message.content)![1];
+    expect(await readFile(join(s.sessionDir, file), "utf8")).not.toMatch(/^\[Full \w+ message saved verbatim/);
+  }
+  const pointer = messages.find((m) => m.role === "user" && /saved verbatim to /.test(m.content))!;
+  expect(await readFile(join(s.sessionDir, /saved verbatim to (\S+?)\. /.exec(pointer.content)![1]), "utf8")).toContain("LAUNCH_CODE=orchid-731");
+});
+
 it("rechecks on a large-to-small model switch and preserves older archive references transitively", async () => {
   const s = await session(), messages = history();
   expect(await compactContext(s, messages, options(1_000_000))).not.toHaveProperty("archivePath");
