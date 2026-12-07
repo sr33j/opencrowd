@@ -7,6 +7,7 @@ import { createSession, executeTool, saveArtifact, HOSTED_ONLY_TOOL_NAMES, OPEN_
 import { MachineWorker } from "../src/worker.js";
 import { createHostedProvider, createHostedToolExecutor } from "../src/hosted-provider.js";
 import { runAgentTaskDetailed } from "../src/index.js";
+import { hostedBuiltinDefinitions, hostedToolSurface, loadTools } from "../src/deferred-tools.js";
 import type { Command, Event } from "@opencrowd/protocol";
 
 const roots: string[] = [];
@@ -42,7 +43,7 @@ describe("hosted-only tools", () => {
     expect(JSON.stringify(result.summary)).not.toContain("live");
   });
 
-  it("advertises deploy_service to the hosted model and inlines the entry artifact over the credential-free socket", async () => {
+  it("offers deploy_service to the hosted model on request and inlines the entry artifact over the credential-free socket", async () => {
     const home = await root(), socketPath = join(home, "bridge.sock");
     const requests: { url: string; body: any; auth?: string }[] = [];
     const server = createServer(async (req, res) => {
@@ -54,7 +55,12 @@ describe("hosted-only tools", () => {
     await new Promise<void>(resolve => server.listen(socketPath, resolve));
     try {
       await createHostedProvider({ socketPath, runId: "run-1", sessionId: "session-1" }).complete([{ role: "user", content: "hi" }], { operationId: "run-1:llm:0" });
-      expect(requests[0].body.tools.map((t: { name: string }) => t.name)).toContain("deploy_service");
+      // Not offered on every call: it loads on request (SRI-243), with its rules.
+      const offered = requests[0].body.tools.map((t: { name: string }) => t.name);
+      expect(offered).toEqual(expect.arrayContaining(["load_tools", "use_tool"]));
+      expect(offered).not.toContain("deploy_service");
+      const loaded = loadTools(hostedToolSurface(hostedBuiltinDefinitions()), { names: ["deploy_service"] });
+      expect(loaded.data).toMatchObject({ tools: [{ name: "deploy_service", rules: expect.stringContaining("export default { async fetch(request, env)") }] });
       const session = await createSession({ workspaceRoot: join(home, "ws"), sessionId: "session-1", budgetCents: 100, approvalMode: "off" });
       await saveArtifact(session, "service/index.js", "export default { fetch: () => new Response('hi') }");
       const execute = createHostedToolExecutor({ socketPath, runId: "run-1", sessionId: "session-1" });

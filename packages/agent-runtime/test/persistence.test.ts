@@ -165,6 +165,36 @@ describe("a failed paid call changes strategy, never ends the run (adf318ab)", (
     expect(off.result.outcome).toBe("stopped");
   });
 
+  // SRI-243: hosted, request_service loads on request, and a last turn has no room for a load.
+  it("hands a hosted run's last turn the definition of the request it may file, and runs it through use_tool", async () => {
+    const filed: Record<string, unknown>[] = [];
+    const tools = economyTools({
+      definitions: () => ["call_paid_service", "request_service"].map((name) => ({ name, description: `${name} description`, parameters: { type: "object", properties: { problem: { type: "string" } } } })),
+      execute: async (name: string, args: Record<string, unknown>) => {
+        if (name === "crowdcode_status") return { ok: true, data: { enabled: true } };
+        if (name === "request_service") { filed.push(args); return { ok: true, data: { accepted: true } }; }
+        return { ok: false, error: "the service answered HTTP 400: refused" };
+      },
+    });
+    const request = { input: "a scene", output: "one image URL", problem: "every image seller refused the prompt", builds_on: "a licensed model", frequency: "per_task_like_this", price_per_call: 0.05 };
+    let n = 0;
+    const provider = { complete: vi.fn(async (messages: { content: string }[]) => wrapping(messages)
+      ? { content: "", toolCalls: [
+        { id: "r1", name: "use_tool", arguments: { name: "request_service", arguments: request } },
+        { id: "done", name: "complete_session", arguments: { final_message: STORY } }] }
+      : call(`c${n}`, "call_paid_service", { url: `https://images-${n++}.example/generate`, body: { prompt: "x" } })) };
+    const result = await runAgentTaskDetailed(await session(), TASK, { provider, dynamicTools: tools, completionGate: tools.completionGate,
+      wrapUpRequest: tools.wrapUpRequest, knowledge: false, hosted: true });
+    const last = provider.complete.mock.calls.at(-1)![0] as { role: string; content: string }[];
+    const wrapUp = String(last.filter((m) => m.role === "user").at(-1)?.content);
+    expect(wrapUp).toContain("call request_service once in this turn");
+    expect(wrapUp).toMatch(/Call request_service and submit_harness_feedback with use_tool; their definitions: /);
+    expect(wrapUp).toContain("request_service description");
+    expect(filed).toEqual([request]);
+    expect(result.outcome).toBe("stopped");
+    expect(result.summary.final_message).toMatch(/^# Midnight Silk/);
+  });
+
   it("spends its last turn delivering, not on a line about turns", async () => {
     let n = 0;
     const execute = vi.fn(async () => ({ ok: true, data: { status: 200, data: { progress: n } } }));

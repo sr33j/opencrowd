@@ -73,7 +73,9 @@ describe("run.start tools and instructions (C2)", () => {
     expect(hosted).not.toHaveBeenCalled();
   });
 
-  it("routes a declared tool over the supervisor socket as control.<name> and appends the instructions", async () => {
+  // SRI-243: declared tools load on request. The model's tools never change
+  // within the session; it loads a tool's definition, then calls it through use_tool.
+  it("loads a declared tool on request and routes its use_tool call over the supervisor socket as control.<name>", async () => {
     const home = await root(), socketPath = join(home, "bridge.sock"); const events: Event[] = [];
     const requests: { url: string; body: any }[] = []; let model = 0;
     const server = createServer(async (req, res) => {
@@ -83,7 +85,11 @@ describe("run.start tools and instructions (C2)", () => {
         ? { ok: true, data: { name: "testing", org: "Personal", role: "personal" } }
         : { ok: false, error: "This tool is not available to this agent.", code: "tool_unavailable" }));
       const response = [
-        { content: "", toolCalls: [{ id: "w", name: "whoami", arguments: {} }, { id: "x", name: "org_agents", arguments: { action: "list" } }] },
+        // Called before it was loaded: not run, and its definition comes back.
+        { content: "", toolCalls: [{ id: "early", name: "use_tool", arguments: { name: "whoami", arguments: {} } }] },
+        { content: "", toolCalls: [{ id: "load", name: "load_tools", arguments: { names: ["org_agents"] } }] },
+        { content: "", toolCalls: [{ id: "w", name: "use_tool", arguments: { name: "whoami", arguments: {} } },
+          { id: "x", name: "use_tool", arguments: { name: "org_agents", arguments: { action: "list" } } }] },
         { content: "", toolCalls: [{ id: "c", name: "complete_session", arguments: { final_message: "I am testing." } }] }
       ][model++];
       res.end(JSON.stringify({ status: "complete", response }));
@@ -98,16 +104,25 @@ describe("run.start tools and instructions (C2)", () => {
       await worker.drain();
       expect(events.filter(e => e.type === "run.finished").at(-1)?.payload.outcome).toBe("completed");
       const models = requests.filter(r => r.url === "/model");
-      expect(models[0].body.tools.map((t: { name: string }) => t.name)).toEqual(expect.arrayContaining(["whoami", "org_agents"]));
-      expect(models[0].body.tools.find((t: { name: string }) => t.name === "whoami")).toEqual({ name: "whoami", description: whoami.description, parameters: whoami.parameters });
+      expect(models).toHaveLength(4);
+      const offered = models.map(m => JSON.stringify(m.body.tools));
+      // One tools array for the whole session: loading a tool never moves the start of the request.
+      expect(new Set(offered).size).toBe(1);
+      const names = models[0].body.tools.map((t: { name: string }) => t.name);
+      expect(names).toEqual(expect.arrayContaining(["load_tools", "use_tool"]));
+      expect(names).not.toContain("whoami"); expect(names).not.toContain("org_agents");
+      expect(systemOf(models[0].body.messages)).toMatch(/whoami \(Your agent's name, org and role\);.*org_agents \(Org agents\)/s);
       expect(systemOf(models[0].body.messages)).toMatch(/\n\nOrg rules: never use example\.com\.\n\nSecond section\.$/);
+      // Nothing ran for the early call; each later one reached control under its own name.
       expect(requests.filter(r => r.url === "/tool").map(r => r.body)).toEqual([
         { runId: "run-1", sessionId: "session-1", name: "control.whoami", arguments: {} },
         { runId: "run-1", sessionId: "session-1", name: "control.org_agents", arguments: { action: "list" } }
       ]);
-      const results = (models[1].body.messages as LlmMessage[]).filter(m => m.role === "tool").map(m => m.content);
-      expect(JSON.parse(results[0]).result).toEqual({ ok: true, data: { name: "testing", org: "Personal", role: "personal" } });
-      expect(results[1]).toContain("This tool is not available to this agent.");
+      const results = (models[3].body.messages as LlmMessage[]).filter(m => m.role === "tool").map(m => JSON.parse(m.content).result);
+      expect(results[0]).toMatchObject({ ok: false, error: expect.stringMatching(/^Not run/), data: { tools: [{ name: "whoami", description: whoami.description, parameters: whoami.parameters }] } });
+      expect(results[1]).toMatchObject({ ok: true, data: { tools: [{ name: "org_agents", description: "Org agents." }] } });
+      expect(results[2]).toEqual({ ok: true, data: { name: "testing", org: "Personal", role: "personal" } });
+      expect(results[3].error).toContain("This tool is not available to this agent.");
       expect(events.filter(e => e.type === "tool.started").map(e => [e.payload.toolName, e.payload.input]))
         .toEqual([["control.whoami", {}], ["control.org_agents", { action: "list" }], ["complete_session", { summary: "I am testing." }]]);
     } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
