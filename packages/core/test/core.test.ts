@@ -536,6 +536,25 @@ describe("large outputs and shell ergonomics (w152)", () => {
     expect(window.data).toMatchObject({ content: "39999\n40000\nLAST-LINE", lines: "39999-40001", total_lines: 40001 });
   });
 
+  it("reads context/ from the session directory, as run_shell does, and never outside it (run a8229642)", async () => {
+    const session = await createSession({ workspaceRoot: await tempRoot(), shellEnabled: true });
+    const archive = `context/${"a".repeat(64)}/transcript.jsonl`;
+    await executeTool("run_shell", { command: `mkdir -p context/transcript ${archive.replace("/transcript.jsonl", "")} && printf 'one\\ntwo\\nthree\\n' > ${archive} && echo '{"role":"user"}' > context/transcript/run-r1.jsonl` }, { session });
+    await saveArtifact(session, "context/notes.md", "the agent's own folder named context");
+    // The path as a pointer gives it, with ./ or absolute inside the session.
+    for (const path of [archive, `./${archive}`, join(session.sessionDir, archive)])
+      expect((await executeTool("read_file", { path, offset: 2, limit: 1 }, { session })).data).toMatchObject({ content: "two", lines: "2-2" });
+    expect((await executeTool("read_file", { path: "context/transcript/" }, { session })).data).toEqual(["context/transcript/run-r1.jsonl"]);
+    // A folder the agent made under artifacts/ and named context is still read.
+    expect((await executeTool("read_file", { path: "context/notes.md" }, { session })).data).toMatchObject({ content: "the agent's own folder named context" });
+    // context/ is the boundary: the session's ledger beside it is not read through it.
+    expect((await executeTool("read_file", { path: "context/../ledger.jsonl" }, { session })).ok).toBe(false);
+    const missing = await executeTool("read_file", { path: `context/${"b".repeat(64)}/transcript.jsonl` }, { session });
+    expect(missing.ok).toBe(false);
+    expect(missing.error).toContain("context/transcript/run-r1.jsonl");
+    expect(missing.error).toContain(archive);
+  });
+
   it("runs a multi-line script, heredoc and pipeline exactly as written", async () => {
     const session = await createSession({ workspaceRoot: await tempRoot(), shellEnabled: true });
     const command = [

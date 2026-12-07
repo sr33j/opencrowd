@@ -16,6 +16,22 @@ import type { SessionState } from "./types.js";
 export const OUTPUTS_DIR = "context/outputs";
 /** Background shell jobs' logs and status (`run_shell` with `background`). */
 export const JOBS_DIR = "context/jobs";
+/**
+ * The session's own records: tool outputs, job logs, run transcripts
+ * (`context/transcript/run-<id>.jsonl`) and what each compaction archived
+ * (`context/<id>/transcript.jsonl`). Every pointer the runtime hands the model
+ * names a path under it relative to the session directory, where run_shell
+ * starts, and read_file resolves it the same way (artifacts.ts).
+ */
+export const CONTEXT_DIR = "context";
+/** One JSONL file per run, every message word for word (agent-runtime transcript.ts). */
+export const TRANSCRIPT_DIR = "context/transcript";
+/**
+ * How to search all of it, as one command a weak model can copy. `-o` with a
+ * bounded pattern prints the match and its surroundings, never a whole
+ * 30,000-character JSONL line; `tail` keeps the newest hits.
+ */
+export const ARCHIVE_SEARCH = "rg -n -o '.{0,120}KEYWORD.{0,240}' context/ | tail -30";
 /** One output file holds at most this much; past it the file says where it stopped. */
 export const OUTPUT_FILE_MAX_BYTES = 16 * 1024 * 1024;
 /** The oldest output files are removed past this, so a loop of large reads cannot fill a 1 GB volume. */

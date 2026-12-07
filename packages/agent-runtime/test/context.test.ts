@@ -385,6 +385,54 @@ it("keeps every message and the full tool output of a run in its transcript, wit
   expect(await readFile(join(s.sessionDir, file!), "utf8")).toBe(`${long}END`);
 });
 
+/**
+ * A scheduled run of the Taskmarket chief read "Earlier context archived at
+ * context/<sha>/transcript.jsonl" from a compaction in an earlier run of its
+ * conversation, and called read_file on that path: ENOENT, because read_file
+ * put it under artifacts/ while rg found it (run a8229642, 2026-12-05). A run
+ * that compacts reads every pointer it was given with read_file, as written.
+ */
+it("reads its compaction archive and transcript with read_file at the paths the pointer gives, and is told where they are when a path is wrong", async () => {
+  const s = await session(), runId = "22222222-3333-4444-8555-666666666666";
+  // What each read_file returned, as the model was shown it when it came back.
+  const reads: string[] = [];
+  let n = 0, pointer: string | undefined, plan: { path: string; offset?: number; limit?: number }[] | undefined;
+  const result = await runAgentTaskDetailed(s, "Collect the readings, then report reading 1.", { runId, contextWindowTokens: 16000, maxTurns: 40,
+    tools: ["run_shell", "read_file"], instructions: ["Mission rules. ".repeat(1150)],
+    onMessage: (message) => { if (message.role === "tool" && message.toolCallId?.startsWith("r")) reads.push(message.content); },
+    provider: { complete: async (messages: LlmMessage[]) => {
+      if (messages.at(-1)?.content.startsWith("[Context compaction.")) return { content: "- [goal] collect readings\n- [open] report reading 1", toolCalls: [] };
+      pointer ??= messages.find((m) => m.role === "user" && /^\[Earlier context archived at /.test(m.content))?.content;
+      if (!pointer) return { content: "", toolCalls: [{ id: `s${n++}`, name: "run_shell", arguments: { command: `printf 'reading ${n}: ORCHID-${n}\\n' && printf 'row %.0s' $(seq 1 400)` } }] };
+      // Every path the pointer names, read as written, then one it does not name.
+      plan ??= [
+        // Line 1 is the system instructions; the run's own messages follow.
+        { path: /archived at (\S+?);/.exec(pointer)![1], offset: 2, limit: 3 },
+        { path: /also in (context\/transcript\/)/.exec(pointer)![1] },
+        { path: `context/transcript/run-${runId}.jsonl`, offset: 1, limit: 4 },
+        { path: `context/${"0".repeat(64)}/transcript.jsonl`, offset: 280, limit: 30 },
+      ];
+      if (reads.length < plan.length) {
+        const { path, ...window } = plan[reads.length];
+        return { content: "", toolCalls: [{ id: `r${n++}`, name: "read_file", arguments: { path, ...window } }] };
+      }
+      return { content: "", toolCalls: [{ id: `d${n++}`, name: "complete_session", arguments: { final_message: "Reading 1 was ORCHID-1." } }] };
+    } } });
+  expect(result.outcome).toBe("completed");
+  expect(pointer).toBeTruthy();
+  const [archive, listing, transcript, missing] = reads;
+  expect(reads).toHaveLength(4);
+  expect(archive).toContain("ORCHID-1");
+  expect(archive).toContain('"lines":"2-4"');
+  expect(listing).toContain(`context/transcript/run-${runId}.jsonl`);
+  expect(transcript).toContain("ORCHID-1");
+  // A path that is not there: the answer names the files that are, and how to search them.
+  expect(missing).not.toContain("ORCHID");
+  expect(missing).toContain(`context/transcript/run-${runId}.jsonl`);
+  expect(missing).toContain(/archived at (\S+?);/.exec(pointer!)![1]);
+  expect(missing).toMatch(/\brg -n\b/);
+});
+
 it("shows a long read_file as a head, a tail and its path, and never cuts the final answer (w152)", async () => {
   const s = await session();
   let turn = 0;

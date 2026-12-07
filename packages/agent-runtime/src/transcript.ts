@@ -1,6 +1,6 @@
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { SessionState } from "@opencrowd/core";
+import { ARCHIVE_SEARCH, TRANSCRIPT_DIR, type SessionState } from "@opencrowd/core";
 import type { LlmMessage } from "./index.js";
 
 /**
@@ -21,7 +21,7 @@ import type { LlmMessage } from "./index.js";
  * System instructions are not conversation and are left out: they were the
  * line that drowned every `grep` of the old archives.
  */
-export const TRANSCRIPT_DIR = "context/transcript";
+export { ARCHIVE_SEARCH, TRANSCRIPT_DIR };
 
 /** Where this run's transcript is, relative to the session directory (where run_shell starts). */
 export function transcriptPath(runId: string | undefined, started: Date): string {
@@ -69,15 +69,7 @@ export function transcriptWriter(session: SessionState, runId: string | undefine
   return { path: relative, append };
 }
 
-/**
- * How to search it, as one command a weak model can copy. `-o` with a bounded
- * pattern prints the match and its surroundings, never a whole 30,000-character
- * JSONL line; `tail` keeps the newest hits. The image's ripgrep config also caps
- * line width (executor.Dockerfile), for a search written any other way.
- */
-export const ARCHIVE_SEARCH = "rg -n -o '.{0,120}KEYWORD.{0,240}' context/ | tail -30";
-
 /** The system prompt's line about it. */
 export const MEMORY_PROMPT = "Your memory of this conversation: every message and tool result, word for word with the full tool output, is saved under context/ in the session directory, where run_shell starts. context/transcript/ has one JSONL file per run, and each context/<id>/ holds what a context compaction archived. A context/cleared-*.jsonl file is an earlier conversation the owner cleared: it is not part of this one, so read it only when the owner asks about that conversation. "
   + "When your context is compacted you keep a summary of the work so far, placed after the request it belongs to. Before redoing a step you may already have done (installing something, listing, fetching or reading the same thing again), search your earlier work with run_shell, for example "
-  + `\`${ARCHIVE_SEARCH.replace("KEYWORD", "TSK-123")}\`, and continue from what it shows.`;
+  + `\`${ARCHIVE_SEARCH.replace("KEYWORD", "TSK-123")}\`, and continue from what it shows. read_file reads the same context/ paths, with offset and limit for a window of lines.`;

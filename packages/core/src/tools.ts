@@ -1,5 +1,5 @@
 import { budgetStatus, createSession } from "./session.js";
-import { appendArtifact, isArtifactDirectory, listArtifacts, listOtherChatArtifacts, readArtifactForModel, saveArtifact } from "./artifacts.js";
+import { appendArtifact, contextReadPath, isArtifactDirectory, listArtifacts, listOtherChatArtifacts, readArtifactForModel, readContextForModel, saveArtifact } from "./artifacts.js";
 import { readLedger, appendLedgerEntry } from "./ledger.js";
 import { DEFAULT_SHELL_TIMEOUT_MS, maxShellTimeoutMs, runShell, SHELL_TIMEOUT_CEILING_MS, shellJobStatus, startShellJob, stopShellJob } from "./shell.js";
 import { recordLocalHarnessFeedback } from "./harness-feedback.js";
@@ -44,12 +44,17 @@ export async function executeTool(name: ToolName, args: Record<string, unknown>,
         // A folder (or "") lists its files: list_files folded in, so a hosted run
         // keeps within its 32 tools with publish_site added (SRI-166).
         const path = optionalString(args.path, "path") ?? "";
+        const lines = lineRange(args.offset, args.limit);
+        // context/ is read from the session directory, as run_shell reads it:
+        // every pointer the runtime gives names a path there.
+        const inContext = contextReadPath(context.session, path);
+        const fromContext = inContext ? await readContextForModel(context.session, inContext, lines) : undefined;
+        if (fromContext) return ok(fromContext);
         if (!path || path.endsWith("/") || await isArtifactDirectory(context.session, path))
           return await listing(path, args.scope);
         // A scope names where to list, so a file this chat holds is read
         // whatever the scope. Listing a file as a folder failed with ENOTDIR
         // on every retry until the run was stopped (SRI-213).
-        const lines = lineRange(args.offset, args.limit);
         if (args.scope !== undefined) {
           try {
             return ok(await readArtifactForModel(context.session, path, lines));

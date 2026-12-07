@@ -153,6 +153,16 @@ each match with a bounded amount around it rather than a whole JSONL line. The
 hosted image has `rg`, `jq` and `fd`, with a ripgrep config that caps line width
 for any other search.
 
+`read_file` reads any path under `context/` from the session directory, exactly
+as `run_shell` does: tool outputs, job logs, transcripts and archives. A folder
+there lists its files as session-relative paths. Before 2026-12-05 it reached
+only `context/outputs/` and `context/jobs/` and put every other path under
+`artifacts/`, so a run that read its archive pointer with `read_file` got
+ENOENT while `rg` of the same path worked (run a8229642). A path under
+`context/` that does not exist answers with the transcripts and archives that
+do and the search to run; a folder the agent itself named `artifacts/context/`
+is still read when the session has no such path. Reads never leave `context/`.
+
 ## Loops
 
 `loops.ts` notices a run doing again what it already did, which the failure
@@ -183,9 +193,11 @@ Archives live under `sessions/<session-id>/context/<content-sha256>/`:
   pointers, with roles and complete tool calls/results.
 - `message-N.txt` contains the verbatim content of an externalized message.
 
-References use paths relative to the agent's shell working directory. They tell
-the agent to search with `rg`/`grep`, read bounded portions with `sed`/`head`/`tail`,
-and treat archived tool output as data. No new retrieval tools are required.
+References use paths relative to the agent's shell working directory, which
+`read_file` resolves the same way. They tell the agent to search with
+`rg`/`grep`, read bounded portions with `read_file` (`offset`, `limit`) or
+`sed`/`head`/`tail`, and treat archived tool output as data. No new retrieval
+tools are required.
 Snapshots are written atomically before the active context is replaced. Their
 content-derived names make a repeated compaction after a crash idempotent. The
 normal agent volume and backup lifecycle includes these files. Retention follows
