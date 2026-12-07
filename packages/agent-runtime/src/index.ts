@@ -817,6 +817,11 @@ export interface AgentRunOptions {
    * Compaction triggers at 80%, targeting 40%; raw context is archived first.
    */
   contextWindowTokens?: number;
+  /**
+   * Every turn's output cap, set by a host (a hosted run's model policy),
+   * within an eighth of the window. Without it, a turn asks for 4,096 tokens
+   * or the model's own maximum, whichever is lower.
+   */
   maxOutputTokens?: number;
   /**
    * The largest output cap a turn whose tool call was cut off may be asked
@@ -1006,7 +1011,11 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
   const dynamicDefinitions = options.chatOnly ? [] : [...options.dynamicTools?.definitions ?? [], ...options.declaredTools?.definitions ?? []];
   const declaredToolNames = new Set(options.chatOnly ? [] : options.declaredTools?.definitions.map((tool) => tool.name) ?? []);
   const model = options.llm?.catalog?.find((m) => m.id === options.llm?.model);
-  const limits = contextLimits(options.contextWindowTokens ?? model?.contextWindowTokens, options.maxOutputTokens ?? model?.maxOutputTokens);
+  // A host's own cap is the run's (SRI-244): CrowdCode starts a reasoning
+  // model's run at 16,384, and every turn the gateway buys asks for that much.
+  // Clamped to the 4,096 default here, the runtime raised a cut-off turn from
+  // 4,096 to the 16,384 it had already been bought with, and named the wrong cap.
+  const limits = contextLimits(options.contextWindowTokens ?? model?.contextWindowTokens, options.maxOutputTokens ?? model?.maxOutputTokens, options.maxOutputTokens);
   const outputCeiling = options.maxOutputCeilingTokens ?? (model
     ? outputCeilingTokens(model.contextWindowTokens, model.maxOutputTokens, centsPer1kToUsdPerMillion(model.outputCostCentsPer1k))
     : undefined);
