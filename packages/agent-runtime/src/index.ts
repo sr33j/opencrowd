@@ -81,6 +81,14 @@ export interface LlmMessage {
   housekeeping?: boolean;
   role: "system" | "user" | "assistant" | "tool";
   content: string;
+  /**
+   * Where the prompt up to this point is the same from one session to the
+   * next: offsets into `content`, in order, each the end of a part to cache
+   * (SRI-242). Only the system message has them: after the fixed text every
+   * agent shares, and at its end. A seller that caches only where it is told
+   * (Anthropic) gets a cache point at each; every other adapter ignores them.
+   */
+  cachePoints?: number[];
   toolCallId?: string;
   toolCalls?: LlmToolCall[];
 }
@@ -741,6 +749,21 @@ export interface LoopCheckpoint {
 export const DEFAULT_CAPABILITY_INDEX =
   "Paid capability index — fast paths the wallet can buy in one call, typically under a cent: web search and news (Exa-grade) plus page scraping via https://stableenrich.dev; social media data via https://stablesocial.dev; more via find_paid_service.";
 
+/**
+ * A run's system message, ordered from most-shared to least-shared (SRI-242):
+ * the fixed text, the same for every agent with the same tools, then what is
+ * the agent's own (the capability index, rebuilt nightly, and the org's
+ * instructions). Its cache points mark the end of each, so a session's first
+ * call reads the prefix the last session wrote, any agent's for the fixed
+ * text and this agent's for the rest. Nothing in it may change per session
+ * or per turn (no date, money or ids): that would make every point a miss.
+ */
+export function systemMessage(fixed: string, own: string[] = []): LlmMessage {
+  const sections = own.filter((section) => section.trim());
+  const content = [fixed, ...sections].join("\n\n");
+  return { role: "system", content, cachePoints: sections.length ? [fixed.length, content.length] : [content.length] };
+}
+
 export interface AgentRunOptions {
   /** Hosted: a model call another model answered because the one asked for was unavailable (SRI-166). */
   onModelFallback?: (fallback: ModelFallback) => void;
@@ -1079,13 +1102,11 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
           "Plan a task's funding once, before its first purchase. When a task will make more than one paid call, or call a service sold on a network you hold little on, call plan_funding with every call you intend to make. One seller can need two networks for one task — articles paid on Base, a free search that only asks a signed wallet proof on Tempo — and plan_funding reads every network each endpoint accepts against what each of your networks can really spend (balance less holds, hosting owed and what is kept for hosting and your own model calls). Make exactly the moves it lists, at most one into any network, and never move funds back the other way in the same run: a round trip pays two fees for nothing. A call whose offer is free (price 0, marked free) needs no balance on any network; never move funds for it. When a paid answer carries a follow-up token (for example a free re-read), the runtime saves it and sends it on the next call to the same URL, so a repeat costs nothing; never pay twice for content you already bought.",
           "When money is what blocks a task, say exactly that and nothing else: which network the service is sold on, what you hold where, and the single thing you need — permission for a move you have quoted, or USDC added on that network. Never dress a funding problem up as the service being unsuitable or unavailable, never imply your wallet is empty when it is not, and never offer a recorded request_service as though it were the answer the owner asked for."]
         : []),
-      capabilityIndex ?? DEFAULT_CAPABILITY_INDEX,
       "When the data lives on a known platform with structured records (Reddit posts and comments, GitHub profiles, X posts, Discord archives, SEC filings, company data), look for that platform's own service first: find_paid_service with a capability such as \"reddit comment search\". Use a paid web search to discover pages you have no URL for and to fill gaps, never serially guessed URLs with curl: one search replaces minutes of blind fetching. A question that needs no current facts, or a page you already have the URL of, needs no search.",
       "Approval, budget, reputation, and payment rails are enforced in code — you cannot bypass them, so state costs plainly and never invent payment details.",
       "When the user says CrowdCode on/off, call set_crowdcode_enabled; default to session scope unless they ask for a persistent default. Use list_my_reviews and delete_my_review for user-directed review management, including while off. When a run bought something, hit a failure or took many steps, consider before finishing whether a concrete paid service would have fixed an observed failure, a poor result or excessive cost, and submit it with request_service (input, output, problem, builds_on, frequency, price_per_call), unless CrowdCode is off. Never restate the task as a service, and never invent a purchase or demand. request_service is only for a service an outside provider could build and sell; a gap in CrowdCode's own tools, data or notices (a missing tool action, an internal report, a notice that left something out) goes to submit_harness_feedback instead.",
       "Generated media never reaches you as base64 you can read: when a service returns audio, an image, video or a PDF, the runtime has already written the bytes to a file and handed you {artifact_path, bytes, media_type} instead. Work from that path with run_shell — ffmpeg, python3 and node are installed, so converting a wav to the mp3 the owner asked for is one command — and leave the deliverable under artifacts/ in the format they asked for. Never pay a second time for a file you already hold.",
-      "Each tool result includes the budget before and after that tool call. Never ask for wallet private keys or secrets.",
-      ...(options.promptSections ?? [])
+      "Each tool result includes the budget before and after that tool call. Never ask for wallet private keys or secrets."
     );
   } else {
     systemPromptParts.push(
@@ -1147,8 +1168,13 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     );
   }
   const messages: LlmMessage[] = options.resume?.messages ?? [
-    { role: "system", content: options.chatOnly ? CHAT_ONLY_SYSTEM_PROMPT
-      : [systemPromptParts.join(" "), ...(options.instructions ?? []).filter((section) => section.trim())].join("\n\n") },
+    options.chatOnly ? systemMessage(CHAT_ONLY_SYSTEM_PROMPT)
+      // Most-shared first (SRI-242): the fixed text, then the capability
+      // index (rebuilt nightly) and the install's own sections, then the
+      // org's instructions.
+      : systemMessage(systemPromptParts.join(" "), [
+        ...(options.dynamicTools ? [capabilityIndex ?? DEFAULT_CAPABILITY_INDEX, ...options.promptSections ?? []] : []),
+        ...options.instructions ?? []]),
     ...(options.history ?? []),
     { role: "user", content: task }
   ];
