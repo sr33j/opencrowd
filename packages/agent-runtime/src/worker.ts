@@ -90,6 +90,8 @@ interface DurableRun {
   summary?: string;
   /** The knowledge tree the run's prompt was built from, reported on run.finished (C7). */
   knowledge?: RunKnowledge;
+  /** Why the run earned CrowdCode's reflection after it, reported on run.finished (SRI-245). */
+  reflection?: string;
   tools: Record<string, { digest: string; result?: ToolResult; approvalPending?: boolean }>;
 }
 /** How often streamed text is sent on: often enough to read as live, rarely enough to stay a handful of events. */
@@ -261,7 +263,8 @@ export class MachineWorker {
       for (const message of run.inbox ?? []) if (run.checkpoint?.deliveredMessageIds?.includes(message.id))
         await this.emit("user.message", { messageId: message.id, content: message.prompt }, command.runId, message.id);
       await this.emit("run.finished", { sessionId: run.sessionId, outcome: run.outcome, checkpointId: run.checkpointId,
-        summary: run.summary, pendingOperationId: run.pendingOperationId, ...(run.knowledge ? { knowledge: run.knowledge } : {}) }, command.runId, command.id);
+        summary: run.summary, pendingOperationId: run.pendingOperationId, ...(run.knowledge ? { knowledge: run.knowledge } : {}),
+        ...(run.reflection && run.outcome === "completed" ? { reflection: { trigger: run.reflection } } : {}) }, command.runId, command.id);
       return;
     }
     // A previously accepted resume may have been interrupted after clearing
@@ -538,6 +541,9 @@ export class MachineWorker {
           hosted && (HOSTED_ONLY_TOOL_NAMES.includes(name) || name === "submit_harness_feedback") ? hosted(name, args, context) : local(name, args, context),
           name, context.toolCallId ? { toolCallId: context.toolCallId, parallel: context.parallel } : undefined)
       });
+      // CrowdCode reflects on a run that earned it after the run, and pays for that itself (SRI-245).
+      const reflection = result.outcome === "completed" ? dynamicTools?.reflectionDue() : undefined;
+      if (reflection) await this.mutate(() => { run.reflection = reflection; });
       // The runtime's "stopped" is CrowdCode ending the run, never the owner (adf318ab read "User stopped").
       await this.finish(runId, run, result.outcome,
         String(result.summary.final_message ?? ""));
@@ -668,6 +674,7 @@ export class MachineWorker {
     this.moneyReadStats.delete(runId);
     await this.emit("run.finished", { sessionId: run.sessionId, outcome, summary,
       checkpointId: run.checkpointId, pendingOperationId: run.pendingOperationId, ...(run.knowledge ? { knowledge: run.knowledge } : {}),
+      ...(run.reflection && outcome === "completed" ? { reflection: { trigger: run.reflection } } : {}),
       ...(reads?.reads ? { moneyReads: { reads: reads.reads, ms: reads.ms, maxMs: reads.maxMs } } : {}) }, runId, run.commandId);
   }
 

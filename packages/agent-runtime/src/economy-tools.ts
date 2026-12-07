@@ -6,6 +6,13 @@ export interface EconomyTools extends DynamicToolsOption {
   completionGate(alreadyNudged?: boolean, run?: CompletionSignals): Promise<CompletionGateResult>;
   /** What a run CrowdCode is ending may still file in its last turn, once (w139), or undefined. */
   wrapUpRequest(run?: CompletionSignals): Promise<WrapUpFiling | undefined>;
+  /**
+   * Why this run earned a reflection that CrowdCode now runs after it, at its
+   * own cost (SRI-245), or undefined. Set by the completion gate of a run that
+   * would have been asked REFLECTION_NUDGE; the host reports it on
+   * `run.finished`.
+   */
+  reflectionDue(): string | undefined;
 }
 
 /** A run at least this long earned a reflection on what would have helped. */
@@ -81,7 +88,14 @@ export function claimsUnavailable(finalMessage: string | undefined): boolean {
 /** Asked, once, of a run that says a capability is unavailable without having searched for it. */
 export const CAPABILITY_CHECK_NUDGE = "Before you tell the owner this can't be done: your answer says a capability is unavailable, but this run has not searched CrowdCode's directory for it. Paid services cover much of what you lack, for example a remote browser that opens pages, clicks and fills in forms (browser automation, computer use), phone calls and SMS, email, posting and booking. Call find_paid_service (or browse_services) for the capability now. If a fitting service exists, offer it to the owner by its name and host, with the price its search result lists and whether it is verified; an unverified one can still be used, and the spending guard asks the owner before paying. Say plainly only the limits that remain: you pay in USDC, not by card, so a browser service can fill in a retailer's checkout but you can't pay a normal retailer. Then call complete_session again.";
 
-export const REFLECTION_NUDGE = `Before this run ends, reflect once. ${ROUTE_GAP} For each worthwhile external service that would have fixed an observed failure, a poor result or excessive cost in this task, call request_service with input, output, problem, builds_on (what it could be built from today: an official API, a licensed dataset, existing paid services, a human-ops team), frequency (one_off, per_task_like_this or recurring) and price_per_call (an estimate, not a budget). Describe a reusable service, never this task's answer restated. A prior purchase or spending permission is not required. If nothing qualifies, submit nothing. Then call complete_session again to finish.`;
+// There is no REFLECTION_NUDGE any more (SRI-245). It asked every run that
+// earned it for one more model turn to file request_service ideas, and that
+// turn was charged to the owner: on the harness benchmark it fired on 32 of 65
+// runs and added 5-6% of what they cost, for CrowdCode's directory and nothing
+// of the owner's task. The completion gate now only records why the run
+// qualified (`reflectionDue`); a hosted run reports it on `run.finished`, and
+// CrowdCode's gateway reflects on the run afterwards from its own records and
+// pays for that call itself. A run on the CLI is not asked at all.
 
 /**
  * Asked instead when the run ends short of its task (SRI-122): one request for
@@ -107,18 +121,19 @@ export const WRAP_UP_REQUEST = `Before you finish, once: ${ROUTE_GAP} If a paid 
 export const WRAP_UP_FILING_TOOLS = ["request_service", "submit_harness_feedback"] as const;
 
 /**
- * The paid tools, and the one thing they ask of a run before it completes:
- * an optional reflection on which services would have helped. No review is
- * ever owed: CrowdCode's gateway judges every settled hosted purchase by
+ * The paid tools, and what they ask of a run before it completes. No review
+ * is ever owed: CrowdCode's gateway judges every settled hosted purchase by
  * itself (SRI-115), so a purchase never holds the run open.
  *
- * The reflection costs a model turn, so it is asked only of runs that earned
- * it (C6): one that ended short of its task (asked for one request, SRI-122),
+ * Only a run that ended short of its task is asked for one more turn
+ * (SHORT_RUN_NUDGE, SRI-122). Any other run that earned a reflection (C6:
  * bought something, had a failed tool, used at least REFLECTION_MIN_TURNS
- * turns, or ended waiting on the owner.
+ * turns, or ended waiting on the owner) finishes without one, and is marked
+ * for CrowdCode's own reflection after it (`reflectionDue`, SRI-245).
  */
 export function economyTools(economy: Pick<EconomyGateway, "definitions" | "execute">, options: { hidden?: ReadonlySet<string>; resuming?: boolean } = {}): EconomyTools {
   let reflected = false;
+  let due: string | undefined;
   const supportsReflection = economy.definitions().some(tool => tool.name === "request_service");
   const supportsDiscovery = economy.definitions().some(tool => tool.name === "find_paid_service");
   return {
@@ -137,8 +152,12 @@ export function economyTools(economy: Pick<EconomyGateway, "definitions" | "exec
       reflected = true;
       const status = await economy.execute("crowdcode_status", {});
       if (!status.ok || !(status.data as { enabled?: boolean })?.enabled) return undefined;
-      return endedShort(run) ? SHORT_RUN_NUDGE : REFLECTION_NUDGE;
+      if (endedShort(run)) return SHORT_RUN_NUDGE;
+      // No turn of the owner's for CrowdCode's directory: CrowdCode reflects afterwards, at its cost.
+      due = trigger;
+      return undefined;
     },
+    reflectionDue: () => due,
     wrapUpRequest: async (run?: CompletionSignals) => {
       if (reflected || !supportsReflection || !reflectionTrigger(run)) return undefined;
       reflected = true;

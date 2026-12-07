@@ -835,7 +835,7 @@ describe("hosted economy: worker wiring", () => {
         case 0: return { content: "", toolCalls: [{ id: "i", name: "inspect_paid_service", arguments: { url: SEARCH, method: "POST" } }] };
         case 1: return { content: "", toolCalls: [{ id: "p1", name: "call_paid_service", arguments: { url: SEARCH, method: "POST", body: { query: "q1" } } }] };
         case 2: return { content: "", toolCalls: [{ id: "p2", name: "call_paid_service", arguments: { url: SEARCH, method: "POST", body: { query: "q2" } } }] };
-        case 3: return { content: "all done", toolCalls: [] };
+        case 3: return { content: "Both searches answered: q1 and q2 each returned one result.", toolCalls: [] };
         default: return { content: "", toolCalls: [{ id: "c", name: "complete_session", arguments: { final_message: "all done" } }] };
       }
     }) };
@@ -853,11 +853,10 @@ describe("hosted economy: worker wiring", () => {
       expect.objectContaining({ ok: true, data: expect.objectContaining({ outcome: "paid_success", review: "automatic" }) })]);
     expect(requests.filter(r => r.name === "economy.pay")).toHaveLength(2);
     expect(requests.filter(r => r.name === "economy.review")).toHaveLength(0);
-    // The only completion nudge is the one-time CrowdCode reflection; no review is asked for.
-    const nudges = (provider.complete.mock.calls[4][0] as { role: string; content: string }[]).filter(m => m.role === "user").slice(1);
-    expect(nudges).toEqual([{ role: "user", content: expect.stringContaining("request_service") }]);
-    expect(nudges[0].content).not.toMatch(/review_paid_service|required review/);
-    expect(provider.complete).toHaveBeenCalledTimes(5);
+    // No completion nudge at all: no review, and the reflection the purchases earned is
+    // CrowdCode's to run after the run, at its own cost (SRI-245).
+    expect(provider.complete).toHaveBeenCalledTimes(4);
+    expect(events.filter(e => e.type === "run.finished").at(-1)?.payload.reflection).toEqual({ trigger: "bought a service" });
     const dynamic = hostedDynamicTools(createHostedEconomy({ socketPath, runId: "r", sessionId: "s", session: await createSession({ workspaceRoot: await root() }), fetcher }));
     // Hosted agents move their own funds between networks; the hosted description replaces AgentCash's.
     expect(dynamic.definitions.find(d => d.name === "bridge_usdc")?.description).toContain("always arrives at your own address");
@@ -911,7 +910,7 @@ it("resumes an approved paid tool after worker restart with the same purchase ID
     switch (turn++) {
       case 0: return { content: "", toolCalls: [{ id: "i", name: "inspect_paid_service", arguments: { url: SEARCH, method: "POST" } }] };
       case 1: return { content: "", toolCalls: [{ id: "p", name: "call_paid_service", arguments: { url: SEARCH, method: "POST", body: { query: "q" } } }] };
-      default: return { content: "done", toolCalls: [] };
+      default: return { content: "The search service answered: ok.", toolCalls: [] };
     }
   }) };
   const options = { agentHome: home, output: (line: string) => { events.push(JSON.parse(line)); }, provider: () => provider,
@@ -931,7 +930,9 @@ it("resumes an approved paid tool after worker restart with the same purchase ID
   const payments = requests.filter(r => r.name === "economy.pay");
   expect(payments).toHaveLength(2);
   expect(payments[0].arguments.purchase_request_id).toBe(payments[1].arguments.purchase_request_id);
-  expect(provider.complete).toHaveBeenCalledTimes(4); // One end-of-task reflection turn.
+  // The purchase earned a reflection: CrowdCode's, after the run, not a turn of the owner's (SRI-245).
+  expect(provider.complete).toHaveBeenCalledTimes(3);
+  expect(events.filter(e => e.type === "run.finished").at(-1)?.payload.reflection).toEqual({ trigger: "bought a service" });
 });
 
 
@@ -988,9 +989,12 @@ it("persists CrowdCode controls, skips remote activity while off, and still mana
   expect(await next.execute("crowdcode_status", {})).toMatchObject({ data: { enabled: false } });
   await restarted.execute("set_crowdcode_enabled", { enabled: true, scope: "default" });
   expect(await next.execute("crowdcode_status", {})).toMatchObject({ data: { enabled: true } });
+  // CrowdCode on again: the gate asks for no turn and marks the run for CrowdCode's own reflection (SRI-245).
   const completion = hostedDynamicTools(restarted);
-  expect(await completion.completionGate()).toMatch(/request_service.*price_per_call/);
   expect(await completion.completionGate()).toBeUndefined();
+  expect(completion.reflectionDue()).toBe("unknown run");
+  expect(await wrapper.completionGate()).toBeUndefined();
+  expect(wrapper.reflectionDue()).toBeUndefined();
 });
 
 describe("hosted economy: moving funds between the agent's networks", () => {

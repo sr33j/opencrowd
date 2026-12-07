@@ -32,7 +32,11 @@ const financial = (): FinancialState => ({
     per_call_approval_threshold_usdc: "0.100000", approval_mode: "auto" } });
 const answer = "The SHA-256 of `hello` begins 2cf24dba5fb0.";
 const complete = (text: string, content = ""): LlmResponse => ({ content, toolCalls: [{ id: `done-${text.length}`, name: "complete_session", arguments: { final_message: text } }] });
-/** The CrowdCode reflection gate, as hosted runs have it, on a run that earned it. */
+/**
+ * The CrowdCode completion gate, as hosted runs have it, on a run whose gate
+ * asks for a housekeeping turn: since SRI-245 only one that ended short of its
+ * task is asked (SHORT_RUN_NUDGE), so the gate is shown the answer as such.
+ */
 function reflection(extra: Partial<EconomyGateway> = {}) {
   const tools = economyTools({
     definitions: () => [{ name: "request_service", description: "Request a missing service", parameters: { type: "object" } }],
@@ -40,8 +44,9 @@ function reflection(extra: Partial<EconomyGateway> = {}) {
     ...extra,
   });
   return { ...tools, completionGate: (nudged?: boolean, run?: CompletionSignals) =>
-    tools.completionGate(nudged, run ? { ...run, paidCalls: Math.max(run.paidCalls, 1) } : run) };
+    tools.completionGate(nudged, run ? { ...run, paidCalls: Math.max(run.paidCalls, 1), finalMessage: ENDED_SHORT } : run) };
 }
+const ENDED_SHORT = "I could not finish all of it.";
 
 describe("SRI-65: the financial snapshot is not the owner's turn", () => {
   /**
@@ -138,16 +143,40 @@ describe("SRI-62: housekeeping that fails does not throw the answer away", () =>
   });
 
   it("finishes the hosted run completed, with the answer, when the housekeeping call pauses", async () => {
-    // A failed tool earns the reflection (C6), so the run makes a housekeeping call.
+    // An answer that says it fell short earns the one housekeeping turn left (SHORT_RUN_NUDGE).
+    const short = `I could not check it twice. ${answer}`;
     const { events } = await hostedRun([
       async () => ({ content: "", toolCalls: [{ id: "bad", name: "complete_session", arguments: { final_message: 42 } }] }),
-      async () => complete(answer),
+      async () => complete(short),
       async (_m, context) => { throw new RuntimePause("payment_unknown", context!.operationId!, "Model request interrupted; payment status needs reconciliation."); },
     ]);
     const finished = events.filter(e => e.type === "run.finished").at(-1)!;
-    expect(finished.payload).toMatchObject({ outcome: "completed", summary: answer });
+    expect(finished.payload).toMatchObject({ outcome: "completed", summary: short });
     // The failed call is still on the record for whoever investigates it.
     expect(events.some(e => e.type === "model.finished" && e.payload.status === "blocked")).toBe(true);
+  });
+});
+
+describe("SRI-245: the reflection is not the owner's turn", () => {
+  it("ends a hosted run that earned a reflection on its answer, and reports the reflection for CrowdCode to run", async () => {
+    let calls = 0;
+    // A failed tool earns the reflection (C6). It used to cost one more model call, billed to the owner.
+    const { events } = await hostedRun([
+      async () => { calls += 1; return { content: "", toolCalls: [{ id: "bad", name: "complete_session", arguments: { final_message: 42 } }] }; },
+      async () => { calls += 1; return complete(answer); },
+      async () => { calls += 1; return complete("Reflection: nothing worth requesting."); },
+    ]);
+    expect(calls).toBe(2);
+    const finished = events.filter(e => e.type === "run.finished").at(-1)!;
+    expect(finished.payload).toMatchObject({ outcome: "completed", summary: answer, reflection: { trigger: "a tool failed" } });
+    expect(events.filter(e => e.type === "model.started")).toHaveLength(2);
+  });
+
+  it("reports no reflection for a run that did not earn one", async () => {
+    const { events } = await hostedRun([async () => complete(answer)]);
+    const finished = events.filter(e => e.type === "run.finished").at(-1)!;
+    expect(finished.payload).toMatchObject({ outcome: "completed", summary: answer });
+    expect(finished.payload.reflection).toBeUndefined();
   });
 });
 
