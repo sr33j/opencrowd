@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { capStrings, centsPer1kToUsdPerMillion, type UnaffordableOutputQuote, contextLimits, fittedOutputTokens, isOutputLimitFinishReason, outputCeilingTokens, raisedOutputTokens, FinancialStateSchema, MAX_EXTERNAL_STRING_CHARS, stripReasoning, CROWDCODE_STOP, type ActionPolicy, type FinancialState } from "@opencrowd/protocol";
-import { completeWithContext, type ContextState, type ModelPrices } from "./context.js";
+import { completeWithContext, withoutNote, type ContextState, type ModelPrices } from "./context.js";
 import { RuntimePause, refusedQuote } from "./pause.js";
 import { inferenceSpent, moneyLine, newMoneyTrack, recordSpend } from "./money-line.js";
 import { moneyReader } from "./money-reads.js";
@@ -887,7 +887,8 @@ export const DISCOVERY_TOOLS = new Set(["find_paid_service", "browse_services", 
 /** Signals for the run that began at the last user message equal to `task`. */
 export function completionSignals(messages: readonly LlmMessage[], task: string, turns: number, finalMessage?: string): CompletionSignals {
   let start = -1;
-  messages.forEach((message, index) => { if (message.role === "user" && message.content === task) start = index; });
+  // The request as sent may carry the money note in front of the owner's words.
+  messages.forEach((message, index) => { if (message.role === "user" && withoutNote(message.content) === task) start = index; });
   const own = messages.slice(start + 1);
   const names = new Map<string, string>();
   let failedTools = 0;
@@ -1331,14 +1332,15 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     try {
       if (options.financialState && !restored?.response && !contextState.prepared) {
         if (reads.beforeModel(backgroundSpending())) await refreshFinancialState();
-        // The snapshot is sent with the history, never written into it.
-        // Written into the history it rewrote message 1 on every turn, and a
-        // prefix that moves every turn is a prefix no seller can cache: a chat
-        // then pays full price for all of itself, every message, for ever. Nor
-        // is it a message of its own: a trailing `user` message is the newest
-        // thing the user said, and models answered it instead of the owner
-        // (SRI-65). `requestMessages` attaches it to the latest user message,
-        // or leaves it out after a tool result that already carries it.
+        // The snapshot never rewrites a message already sent. Kept in message
+        // 1 and rewritten every turn, it moved the prefix every turn, and a
+        // prefix that moves is one no seller can cache: a chat then paid full
+        // price for all of itself, every message, for ever. Nor is it a
+        // message of its own: a trailing `user` message is the newest thing
+        // the user said, and models answered it instead of the owner
+        // (SRI-65). `attachNote` puts it on the latest user message as that
+        // is first sent, where it then stays, or leaves it out after a tool
+        // result that already carries it (SRI-241).
         const legacy = messages.findIndex(m => m.role === "system" && m.content.startsWith(financialPrefix));
         if (legacy !== -1) messages.splice(legacy, 1);
         const line = moneyLine(financial, money);

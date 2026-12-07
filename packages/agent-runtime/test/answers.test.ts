@@ -86,7 +86,9 @@ describe("SRI-65: the financial snapshot is not the owner's turn", () => {
     const last = requests[1].at(-1)!;
     expect(last).toMatchObject({ role: "user" });
     expect(last.content).toMatch(/^\[Automatic note from CrowdCode[\s\S]*\]\n\nAlso say hi\.$/);
-    expect(requests[1].filter(m => m.role === "user" && m.content.includes("Money: "))).toHaveLength(1);
+    // The first note stays on "Start" exactly as it was sent (SRI-241); none rides on a tool result.
+    expect(requests[1].slice(0, requests[0].length)).toEqual(requests[0]);
+    expect(requests[1].filter(m => m.role !== "user" && m.content.startsWith("[Automatic note"))).toHaveLength(0);
   });
 });
 

@@ -10,11 +10,12 @@ export interface ContextState {
   /** Once prepared, an interrupted/paused request must be replayed byte-for-byte. */
   prepared?: boolean;
   /**
-   * This turn's changing context (the hosted financial snapshot), attached to
-   * the latest user message of the request and never added to the history.
-   * Checkpointed, because a paused payment has to be replayed byte for byte,
-   * and kept out of `messages` so the prefix a seller caches does not move
-   * when a balance does. See `requestMessages`.
+   * This turn's changing context (the hosted financial snapshot), not yet
+   * sent. It is attached to the latest user message as the request is
+   * prepared, and from then on that message carries it, exactly as sent, in
+   * every later request, the checkpoints and the saved history
+   * (`attachNote`). Only a checkpoint written before that change still holds
+   * one here next to a prepared request.
    */
   note?: string;
   /**
@@ -85,25 +86,45 @@ export interface ModelPrices {
   cachedInputPriceUsdPerMillion?: number;
 }
 
+/** How a note begins, and the line that ends it, so code can read the owner's own words. */
+export const NOTE_OPENING = "[Automatic note from CrowdCode, not written by the user";
+const NOTE_END = "]\n\n";
+
+/** A user message's own words, without the note attached to it. */
+export function withoutNote(content: string): string {
+  if (!content.startsWith(NOTE_OPENING)) return content;
+  const end = content.indexOf(NOTE_END);
+  return end === -1 ? content : content.slice(end + NOTE_END.length);
+}
+
 /**
- * The messages a turn actually sends: the history, with this turn's note on
- * the latest user message.
+ * Puts this turn's note on the latest user message of the history, as the
+ * request that carries it is prepared, and never changes it again.
  *
  * 0.16.0 sent the snapshot as a message of its own after the history, and a
  * trailing `user` message is, to a model, the newest thing the user said. On
  * the turn after a tool call it answered that instead of the owner: "Snapshot
  * received and noted as authoritative. No additional action taken." (SRI-65,
- * gpt-5.6-luna, the default model). Now the note is prefixed to a message the
- * user (or this runtime) really sent, so the request is still the last words
- * the model reads. After a tool result there is no note at all: the result
- * already carries `budget_after_tool_call`, the same snapshot read after the
- * tool ran, and leaving the request unchanged keeps the whole prefix cached.
+ * gpt-5.6-luna, the default model). So the note is prefixed to a message the
+ * user (or this runtime) really sent, and the request is still the last words
+ * the model reads.
+ *
+ * Until SRI-241 the note was added to the request and left out of the
+ * history, so the next request sent that message without it. A seller caches
+ * what it was sent: the second call of every run missed the cache from the
+ * owner's message on and paid full price for all of it, a third of a hosted
+ * run's Opus cost (2026-12-07, five tasks, 50% → 76% cache hit). So a message
+ * is never changed once sent. After a tool result there is no new note at
+ * all: the result already carries `budget_after_tool_call`, the same snapshot
+ * read after the tool ran.
  */
-export function requestMessages(messages: LlmMessage[], state: ContextState): LlmMessage[] {
-  if (state.trailingMessage) return [...messages, state.trailingMessage];
-  const last = messages.at(-1);
-  if (!state.note || last?.role !== "user") return messages;
-  return [...messages.slice(0, -1), { ...last, content: `${state.note}\n\n${last.content}` }];
+export function attachNote(messages: LlmMessage[], state: ContextState): void {
+  const note = state.note;
+  if (note === undefined) return;
+  state.note = undefined;
+  const at = messages.length - 1;
+  const last = messages[at];
+  if (last?.role === "user") messages[at] = { ...last, content: `${note}\n\n${last.content}` };
 }
 
 export async function completeWithContext(session: SessionState, messages: LlmMessage[], options: {
@@ -127,10 +148,15 @@ export async function completeWithContext(session: SessionState, messages: LlmMe
       if (result.archivePath) await options.onCompaction?.({ ...result, archivePath: result.archivePath });
       options.state.prepared = true;
     }
+    // Into the history before the checkpoint, so what is frozen, replayed and
+    // kept is the request exactly as sent. A checkpoint written before SRI-241
+    // holds its note beside the messages; it is attached here the same way.
+    attachNote(messages, options.state);
     await options.checkpoint?.(); // freeze the exact request BEFORE payment/network I/O
     try {
       const retry = options.state.retry ?? 0;
-      const request = requestMessages(messages, options.state);
+      // Only a 0.16.0 checkpoint carries a standalone snapshot; it is replayed as it was sent.
+      const request = options.state.trailingMessage ? [...messages, options.state.trailingMessage] : messages;
       const response = await options.provider.complete(request, { signal: options.signal,
         operationId: options.operationId && `${options.operationId}${retry ? `:context:${retry}` : ""}`,
         ...(options.state.outputTokens ? { maxOutputTokens: options.state.outputTokens } : {}),
@@ -146,7 +172,6 @@ export async function completeWithContext(session: SessionState, messages: LlmMe
           ? Math.min(1, cached / used) : 0;
       }
       options.state.prepared = false;
-      options.state.note = undefined;
       options.state.trailingMessage = undefined;
       options.state.retry = 0;
       return response;
@@ -234,7 +259,8 @@ export function droppedLine(message: LlmMessage, toolNames: Map<string, string>)
     // The calls are already summarised by their own results; prose is not.
     return said ? `said: ${said}` : calls ? `ran: ${calls}` : "";
   }
-  return `${message.role}: ${oneLine(message.content)}`;
+  // The owner's words, not the money note sent with them.
+  return `${message.role}: ${oneLine(message.role === "user" ? withoutNote(message.content) : message.content)}`;
 }
 /** The archive pointer and the running summary, as one message. */
 export function archiveReference(archivePath: string, lines: readonly string[], heading = SUMMARY_HEADING): string {
@@ -313,9 +339,9 @@ export async function compactContext(session: SessionState, messages: LlmMessage
     }
     return saved;
   };
-  // The note is this turn's own context, sent with the history and never part
-  // of it, so it is budgeted for exactly like the tools: it takes room in the
-  // request without being something compaction may remove.
+  // The note is not in the history until it is sent, and compaction must not
+  // remove it before then, so it is budgeted for exactly like the tools: it
+  // takes room in the request without being something compaction may remove.
   const extra = options.state.trailingMessage ?? options.state.note;
   const toolTokens = estimateContextTokens(options.tools) + 32 + (extra ? estimateContextTokens(extra) : 0);
   const toolBytes = Buffer.byteLength(JSON.stringify(options.tools)) + 32 + (extra ? Buffer.byteLength(JSON.stringify(extra)) + 1 : 0);
@@ -399,7 +425,7 @@ export async function compactContext(session: SessionState, messages: LlmMessage
     if (EXTERNALIZED.test(message.content)) return message.content;
     // The opening words say what the file is ("Part 3 of the harbour log…"),
     // which is what lets a model know which file a later question is about.
-    const preview = message.role === "user" ? ` It began: "${oneLine(messages[index].content, EXTERNALIZE_PREVIEW_CHARS)}"` : "";
+    const preview = message.role === "user" ? ` It began: "${oneLine(withoutNote(messages[index].content), EXTERNALIZE_PREVIEW_CHARS)}"` : "";
     const pointer = `[Full ${message.role} message saved verbatim to ${ref(index)}. Use rg/grep, sed/head/tail or read_file with offset and limit to read relevant portions before proceeding; do not load the entire file.${preview}]`;
     if (pointer.length >= message.content.length) return message.content;
     await atomicWrite(join(dir, `message-${index + 1}.txt`), messages[index].content);
