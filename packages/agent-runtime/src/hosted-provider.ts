@@ -1,7 +1,8 @@
 import { MAX_REASONING_CHARS, FinancialStateSchema, parseNetworkBalances, type FinancialState, ContextWindowExceeded, isContextWindowError, isRequestTooLargeError, upstreamRefusalSummary, MODEL_SELLER_REQUEST_MAX_BYTES, MODEL_BRIDGE_TIMEOUT_MS, HOSTED_TOOL_BRIDGE_TIMEOUT_MS, HOSTED_CONTROL_TOOL_TIMEOUT_MS, SERVICE_RESPONSE_MAX_BYTES } from "@opencrowd/protocol";
 import { request } from "node:http";
 import { isAbsolute } from "node:path";
-import { OPEN_CROWD_TOOLS, RunBudgetReached, hostOffers, readArtifact, type ToolResult } from "@opencrowd/core";
+import { RunBudgetReached, readArtifact, type ToolResult } from "@opencrowd/core";
+import { hostedBuiltinDefinitions, hostedToolSurface } from "./deferred-tools.js";
 import { boundResponse } from "@opencrowd/economy";
 import type { DynamicToolDefinition, LlmProvider, LlmResponse } from "./index.js";
 import { type HostedToolExecutor } from "./worker.js";
@@ -25,15 +26,16 @@ export class HostedRequestError extends Error {
 
 /** Narrow local transport. The supervisor owns remote authorization; neither
  * model code nor the agent subprocess receives wallet or gateway credentials.
- * `extraTools` are the run's dynamic (economy gateway) definitions, advertised
- * to the hosted model alongside the built-in tools. */
+ * `extraTools` are the run's dynamic (economy gateway) and control-declared
+ * definitions; with the built-in tools, the core of them is offered to the
+ * hosted model and the rest load on request (deferred-tools.ts). */
 export function createHostedProvider(options: { socketPath: string; runId: string; sessionId: string; extraTools?: DynamicToolDefinition[];
   /** A chat-only model is sent no tools, and a history without tool calls (`chat-only.ts`). */
   chatOnly?: boolean }): LlmProvider {
   if (!isAbsolute(options.socketPath)) throw new Error("Hosted bridge socket must be absolute");
-  // list_files is read_file on a folder: its slot is publish_site's, within MODEL_MAX_TOOLS (SRI-166).
-  const tools = options.chatOnly ? [] : [...OPEN_CROWD_TOOLS.filter(tool => !["spawn_subagent", "check_subagents", "list_files"].includes(tool.name) && hostOffers(tool.name)).map(tool => tool.name === "get_budget_status"
-    ? { ...tool, description: "Read authoritative hosted finances in full: live USDC wallet balance per network, settled inference and service spending for this run, pending holds, and the runway (what a model call costs and how many are left)." } : tool), ...(options.extraTools ?? [])];
+  // The core tools and the two that load the rest, the same list the loop
+  // unwraps calls against (deferred-tools.ts, SRI-243).
+  const tools = options.chatOnly ? [] : hostedToolSurface([...hostedBuiltinDefinitions(), ...(options.extraTools ?? [])]).offered;
   return {
     async complete(messages, context) {
       const operationId = context?.operationId;

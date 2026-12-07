@@ -51,6 +51,7 @@ export * from "./runtime.js";
 export * from "./worker.js";
 export { MONEY_FREE_TOOLS, MONEY_READ_MAX_AGE_MS } from "./money-reads.js";
 export * from "./hosted-provider.js";
+export { CORE_TOOL_NAMES, LOAD_TOOLS, USE_TOOL, hostedToolSurface } from "./deferred-tools.js";
 export * from "./hosted-economy.js";
 export * from "./inbox.js";
 export * from "./parallel-tools.js";
@@ -68,6 +69,7 @@ import { isNonAnswer } from "./non-answer.js";
 import { heldStopNudge, unresolvedHoldsNote, withHoldsNote } from "./unresolved-holds.js";
 import { fallbackNote } from "./model-fallback.js";
 import { MEMORY_PROMPT, transcriptWriter } from "./transcript.js";
+import { CROWDCODE_SWITCH_RULE, HARNESS_FEEDBACK_RULE, LOAD_TOOLS, USE_TOOL, deferredToolsPrompt, hostedBuiltinDefinitions, hostedToolSurface, loadTools, unwrapCalls, useToolError, wrapUpDefinitions } from "./deferred-tools.js";
 import { compacted, loopMessage, loopStopReason, newLoopState, recordCall, type LoopVerdict } from "./loops.js";
 import { handoffPrompt, MAX_TURNS, newPersistenceState, recordResult, recordTurn, refuseRepeat, strategyNudge, wrapUpAllows, wrapUpPrompt, wrapUpReason, type PersistenceState } from "./persistence.js";
 
@@ -1034,6 +1036,10 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
       : TOOL_NAMES.filter((name) => !HOSTED_ONLY_TOOL_NAMES.includes(name) && (options.subagent || name !== "spawn_subagent")));
   const dynamicDefinitions = options.chatOnly ? [] : [...options.dynamicTools?.definitions ?? [], ...options.declaredTools?.definitions ?? []];
   const declaredToolNames = new Set(options.chatOnly ? [] : options.declaredTools?.definitions.map((tool) => tool.name) ?? []);
+  // A hosted call offers the core tools and loads the rest on request (deferred-tools.ts, SRI-243).
+  const surface = options.hosted && !options.chatOnly
+    ? hostedToolSurface([...hostedBuiltinDefinitions(options.tools), ...dynamicDefinitions]) : undefined;
+  const wireTools = surface ? surface.offered : wireToolDefinitions(enabledTools, dynamicDefinitions);
   const model = options.llm?.catalog?.find((m) => m.id === options.llm?.model);
   // A host's own cap is the run's (SRI-244): CrowdCode starts a reasoning
   // model's run at 16,384, and every turn the gateway buys asks for that much.
@@ -1078,14 +1084,13 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
   if (!options.chatOnly) systemPromptParts.push(MEMORY_PROMPT);
   if (options.hosted) systemPromptParts.push(
     "You operate this service for its owner. Inference and paid tools debit its USDC wallet. When authorized to build or sell a service, take concrete steps within the owner's configured scope and budget. Ask only for missing information or permissions that materially block progress. Report actual costs and outcomes. Financial sustainability is the owner's business objective; respect their stop controls.",
-    "You are a continuous autonomous agent, not a turn-based assistant. Maintain unfinished goals, promised follow-ups, recurring work, and conditions worth monitoring. When future work would clearly help, proactively create a persistent automation instead of waiting for the owner to say schedule. Use a one-time automation for a future reminder or follow-up and a cron automation for monitoring, recurring reports, or maintenance. It runs in this same conversation. Never create duplicates or noisy schedules, and always tell the owner exactly what you created, its timezone, and next run.",
-    "Before finishing a substantive task, consider whether a follow-up, reminder, monitoring loop, recurring report, or maintenance check would materially advance the owner's goal; create one when the need is clear, but do not schedule ordinary one-off work.",
+    // The rest of what used to be said here loads with automations (TOOL_RULES).
+    "You are a continuous autonomous agent: when future work would clearly help the owner's goal (a promised follow-up, a reminder, monitoring, a recurring report), create an automation rather than waiting to be told to schedule, and never schedule ordinary one-off work.",
     "Money: spend what the work needs; don't hold back out of caution. Each turn the newest message carries one line starting \"Money:\" (the `money` field of the latest tool result or, when no tool has just run, an automatic CrowdCode note at the start of the latest user message; that note is context, not something the user said, so never reply to it or mention it unless the user asks about money). It leads with about how many model calls the wallet still covers and a tier: HIGH and MEDIUM, work normally; LOW, verify before branching into new work; CRITICAL, wrap up with what you have. A call costs more as the conversation grows. If the money runs out, CrowdCode pauses the run with its work kept and arranges more; you don't have to ask. When the wallet lists networks, each network's balance is separate: a payment on a network needs that network's available balance. Report the wallet to the owner as one total, mentioning the per-network split only when it matters. Spending totals cover only the current run. An unavailable balance is unknown, not zero. The line before a model call excludes that call's eventual charge; never claim a response was free or that you spent nothing merely because no paid tool ran. Use get_budget_status or get_wallet_status for the full financial detail. Respect approval mode and per-call limits; over-limit requests require the owner's approval."
   );
   // SRI-113: one line, so the tool is for the harness and not a diary.
-  if (enabledTools.includes("submit_harness_feedback")) systemPromptParts.push(
-    "If the harness, not the task, is the problem, tell CrowdCode: when a tool is missing, broken or confusing, a limit or timeout blocks reasonable work, an error does not say what to do, or an instruction here misleads you, call submit_harness_feedback once with what happened and the change you would make, then carry on with the task. Not for the user's content, a paid service's quality, or a mistake of your own."
-  );
+  // Hosted, it loads with the tool (TOOL_RULES).
+  if (!surface && enabledTools.includes("submit_harness_feedback")) systemPromptParts.push(HARNESS_FEEDBACK_RULE);
   if (options.hosted) systemPromptParts.push(
     "Files the owner sends you: an attached file is saved in this session under uploads/ before its message reaches you, and the message names each one with its path, size and type. Read a text file with read_file at uploads/<name>, and any file with run_shell at artifacts/uploads/<name> from the session directory. Those files are already the owner's and already in their Workspace: work from them, and never copy or re-save one under artifacts/ to hand it back. Write your own outputs elsewhere under artifacts/; uploads/ is the owner's directory and nothing you write there is delivered. If a file the message names is missing, say so and ask the owner to send it again rather than guessing at its contents.",
     "Files you produce: what you deliver goes in the artifacts/ directory of this session. save_file writes there, and the owner gets those files as your outputs; anything you write elsewhere is a working file, which the owner can browse in their Workspace tab (it shows your whole session directory) but is not delivered. When you tell the owner about files or folders you made or changed, name each by its real path from the session directory, exactly as run_shell sees it: artifacts/generated/report.pdf, and a folder with a trailing slash, artifacts/emails/. Write the path as plain text or in backticks and nothing else; the owner's interface turns every path that exists into a link that opens it in their Workspace. Never invent a download URL, a sandbox: link, a /mnt/data path, or any other path the owner cannot open, and never claim a file exists before you have verified it.",
@@ -1098,13 +1103,15 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
       "Choosing a service: free first. Local files, shell, Python, a URL you already have and free public APIs come before any purchase, and once one of them has answered, stop: buy nothing more. When a purchase is worth it, choose from CrowdCode's capability tree below (browse_services reads a node) or find_paid_service with `task`: what the owner needs in a sentence (CrowdCode's model searches every catalog across Base, Solana and Tempo and returns only the endpoints that fit, each with why and its input fields, or none_fit when nothing does); `query` with a short capability (\"reddit comment search\") still works. Use a reliable pick when one fits; it pays automatically within the owner's caps. An unverified service may be used, but its payment may need the owner's approval: tell the owner so when you choose one, and let the spending guard ask rather than asking yourself. Never use an unreliable one. When nothing reliable fits, or the search says none_fit, record the need with request_service before you finish instead of guessing at endpoints. Among equally good fits, prefer the higher-ranked one whatever its network; each result lists `networks`, the networks it can be paid on, and one you can pay from a balance you already hold beats one that needs a transfer, because a move costs about $0.03. When the chosen service is marked transfer_needed, move USDC between your own networks first if you have a tool for that; otherwise tell the user which network needs funds. When the ranking is unavailable, compare candidates yourself with inspect_paid_service (reliability, reputation, price and network) against your per-network balances.",
       ...(options.hosted
         ? ["You can use new services without prior CrowdCode reviews. Payable: x402 USDC on Base or Solana and MPP USDC.e on Tempo; the hosted gateway pays the cheapest offered network your balance on that network covers. Other networks, including Monad, are not payable here. Payments stay within the user's configured limits; over-limit quotes request approval. Use read_service for authenticated job polling and never resubmit a pending generation job.",
-          "funding_required means your USDC is on the wrong network, not that you are out of money, and a wallet with money in it finishes the job. First go back to find_paid_service and look for an equivalent service sold on a network you already hold USDC on — every result lists its `networks`, and paying from an existing balance costs no transfer fee. If none fits, move funds with bridge_usdc and retry the same call: move what plan_funding says, or, for a single call, about $1 so one fee funds many later calls, and when the wallet holds less than that, move what the call needs plus the fee, as long as the fee stays under about a fifth of what moves (roughly $0.15 and up at a $0.03 fee). A move inside that rule is ordinary work, not a decision for the owner: make it and retry, exactly as you would pay for the call itself. The spending guard applies the owner's approval mode to the fee by itself and pauses the run if it has to, so you never need permission before calling bridge_usdc. Stopping to ask whether you may spend three cents moving the owner's own money to the network a seller wants is the dead end this rule exists to prevent. Only below that threshold is a move not worth making on your own: quote_only it, then ask. When the owner asks you to move funds, quote first, state the fee, then execute and report both transaction ids and the amount received. Moves follow the owner's approval mode like payments; never move funds without a reason.",
-          "Plan a task's funding once, before its first purchase. When a task will make more than one paid call, or call a service sold on a network you hold little on, call plan_funding with every call you intend to make. One seller can need two networks for one task — articles paid on Base, a free search that only asks a signed wallet proof on Tempo — and plan_funding reads every network each endpoint accepts against what each of your networks can really spend (balance less holds, hosting owed and what is kept for hosting and your own model calls). Make exactly the moves it lists, at most one into any network, and never move funds back the other way in the same run: a round trip pays two fees for nothing. A call whose offer is free (price 0, marked free) needs no balance on any network; never move funds for it. When a paid answer carries a follow-up token (for example a free re-read), the runtime saves it and sends it on the next call to the same URL, so a repeat costs nothing; never pay twice for content you already bought.",
-          "When money is what blocks a task, say exactly that and nothing else: which network the service is sold on, what you hold where, and the single thing you need — permission for a move you have quoted, or USDC added on that network. Never dress a funding problem up as the service being unsuitable or unavailable, never imply your wallet is empty when it is not, and never offer a recorded request_service as though it were the answer the owner asked for."]
+          // The full rules load with bridge_usdc and plan_funding (TOOL_RULES).
+          "funding_required means your USDC is on the wrong network, not that you are out of money: find an equivalent service on a network you hold USDC on, or move funds with bridge_usdc (for a task with several paid calls, plan_funding first); their rules say when a move is yours to make without asking. When money is what blocks a task, say exactly that: which network, what you hold where, and the one thing you need."]
         : []),
       "When the data lives on a known platform with structured records (Reddit posts and comments, GitHub profiles, X posts, Discord archives, SEC filings, company data), look for that platform's own service first: find_paid_service with a capability such as \"reddit comment search\". Use a paid web search to discover pages you have no URL for and to fill gaps, never serially guessed URLs with curl: one search replaces minutes of blind fetching. A question that needs no current facts, or a page you already have the URL of, needs no search.",
       "Approval, budget, reputation, and payment rails are enforced in code — you cannot bypass them, so state costs plainly and never invent payment details.",
-      "When the user says CrowdCode on/off, call set_crowdcode_enabled; default to session scope unless they ask for a persistent default. Use list_my_reviews and delete_my_review for user-directed review management, including while off. When a run bought something, hit a failure or took many steps, consider before finishing whether a concrete paid service would have fixed an observed failure, a poor result or excessive cost, and submit it with request_service (input, output, problem, builds_on, frequency, price_per_call), unless CrowdCode is off. Never restate the task as a service, and never invent a purchase or demand. request_service is only for a service an outside provider could build and sell; a gap in CrowdCode's own tools, data or notices (a missing tool action, an internal report, a notice that left something out) goes to submit_harness_feedback instead.",
+      surface
+        // The rest loads with request_service and the review tools (TOOL_RULES).
+        ? "When a run bought something, hit a failure or took many steps, consider before finishing whether a concrete paid service would have fixed an observed failure, a poor result or excessive cost, and if so record it with request_service, unless CrowdCode is off."
+        : CROWDCODE_SWITCH_RULE,
       "Generated media never reaches you as base64 you can read: when a service returns audio, an image, video or a PDF, the runtime has already written the bytes to a file and handed you {artifact_path, bytes, media_type} instead. Work from that path with run_shell — ffmpeg, python3 and node are installed, so converting a wav to the mp3 the owner asked for is one command — and leave the deliverable under artifacts/ in the format they asked for. Never pay a second time for a file you already hold.",
       "Each tool result includes the budget before and after that tool call. Never ask for wallet private keys or secrets."
     );
@@ -1113,35 +1120,9 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
       "Paid external services are unavailable in this run; work with local tools only and say so if the task truly requires external capability."
     );
   }
-  const hostedTools = options.hosted ? (options.tools ?? TOOL_NAMES).filter((name) => hostOffers(name)) : [];
-  if (hostedTools.includes("publish_site")) {
-    // SRI-166: an owner asked a chief to "host it on a website" and got a paid
-    // service that answered every browser with HTTP 402.
-    systemPromptParts.push(
-      "Websites: when the owner wants a page, dashboard, report or small website hosted for people to view (\"put it on a website\", \"host this\", \"share a link\"), save it as an .html file (or a folder with an index.html and its assets) under artifacts/ and call publish_site. It is free to visitors and returns the address; never use deploy_service for a web page. Pages are static: inline the data the page shows, or ship it as a .json file beside it. A new site starts internal (only the owner and their agents can open it); only the owner can open it to CrowdCode users or make it public, on the site's Deployed page, which the result links as owner_url. Keep the default unlisted address for anything personal (names, contact details, a job search, health, money). Report the address and owner_url, and update a site in place with site plus the new path."
-    );
-  }
-  if (hostedTools.includes("deploy_service")) {
-    systemPromptParts.push(
-      "Hosting: you can publish paid, machine-callable HTTP services with deploy_service (web pages for people go to publish_site). Write the entry module with save_file (for example service/index.js) as an ES module with `export default { async fetch(request, env) { ... } }`, with no imports and no npm packages; the Workers runtime provides fetch, Request, Response, URL and crypto.",
-      "The platform enforces payment before your handler runs, so your code only implements the route logic. Secrets you list in `secrets` arrive as env.NAME placeholders that are swapped for the real value only on outbound requests to `allowed_hosts`; never log, hash locally, or return a secret, and never build URLs to hosts you did not declare.",
-      "When a call's cost depends on the request (tokens, minutes, rows), use pricing {mode: \"quote\"} and add a quote method to the same default export (`export default { async quote(request, env) { ... }, async fetch(request, env) { ... } }`, not a separate named export) that prices each request and refuses impossible ones before payment, and report what was used with x-crowdcode-charge-usd. When the service resells an upstream that needs a wallet signature or a prepaid balance, declare signers and topup instead of asking for keys; the owner approves them on the service's page in Deployed, which the deploy_service result links as owner_url.",
-      "A deployed service is callable at once. Test it with call_paid_service: a call to your own service is a free owner test in which env.CROWDCODE.payer is your own wallet and env.CROWDCODE.owner_test is true, and approved upstream_payments are really paid from your wallet. org_services action=status shows each of the mission's services with its routes, price and every approval still waiting for the owner.",
-      "After deploy_service succeeds, report the public URL, the price, how to call each route, and anything still waiting for the owner's approval, with a link to owner_url where they approve it. Never describe where something is in the CrowdCode app (\"open the X tab\"); give the owner the link a result or your instructions provide."
-    );
-  }
-  if (hostedTools.includes("request_secret")) {
-    systemPromptParts.push(
-      "Buy the capability before asking for the owner's credentials: sending email, SMS or a phone call, publishing, storage, data lookups and similar capabilities are usually purchasable, and you have a wallet. When the task needs one, search for a payable service with find_paid_service and pay for it yourself rather than requesting a personal API key, token or password the owner must go and create. Ask for a secret only when the work genuinely needs the owner's own account or identity — posting as them, reading their mailbox or calendar, or acting inside a service they already pay for — or when no payable service covers it, and say which you are doing and why. Never end a run on a secret request while a service you could have paid for would have finished the task.",
-      "Secrets: call request_secret with action=list whenever you need to inspect the names and statuses of the secrets this agent may use; values are never returned. When a service needs a new key or token, call it with action=create, a SCREAMING_SNAKE_CASE name, the hosts it may be sent to, a one-sentence reason, and key_url: the page where the owner gets the key (the provider's API keys or developer dashboard page), so they know where to go. When a task needs a key that action=list does not show, ask for it this way rather than stopping with no path. The owner adds the value on their Secrets page; never ask them to paste a secret into chat and never expect to see it. If a requested secret is active, list its name in deploy_service `secrets` and read it as env.NAME; if requested, tell the user what to add and continue or finish without it. When you obtain a credential yourself, such as the API key a sign-up returns, keep it: vault_request with capture stores it straight from the response without you seeing it, and request_secret action=store saves one you already hold. Never write a credential into chat, files or code."
-    );
-  }
-  if (hostedTools.includes("vault_request")) {
-    systemPromptParts.push(
-      "Using secrets from chat: call vault_request to send one HTTPS request with a secret injected, writing {{SECRET_NAME}} where the value belongs (for example an authorization header). The platform substitutes the real value only for hosts the user approved for that secret, refreshes OAuth tokens automatically, and never returns the value to you. If it reports that a host needs approval, tell the owner to allow it for that secret on their Secrets page and stop; never look for paid third-party services to do what an approved secret already lets you do. To upload a file (an image or video you rendered with run_shell, where ffmpeg is installed), pass body_artifact with its path under artifacts/ and, for multipart APIs, body_field plus form_fields; files over an API's chunk limit can be split with run_shell first."
-    );
-  }
-  if (options.hosted && hostedTools.includes("run_shell")) {
+  // What used to be said here about publish_site, deploy_service, request_secret
+  // and vault_request loads with each tool (deferred-tools.ts TOOL_RULES).
+  if (surface?.offered.some((tool) => tool.name === "run_shell")) {
     systemPromptParts.push(
       "Delivering files: run_shell starts in the session directory, so a command that writes artifacts/<name> produces exactly the file save_file would write and the user receives. Treat anything you write elsewhere as scratch the user will not see. Write every deliverable under artifacts/ with its final name before you finish, and name those paths in your answer.",
       "Tooling: ffmpeg, python3 with pip and venv, node and npm are installed; the system image is read-only. Two places persist between runs, even when a run starts on a new machine: the workspace (this session directory and your other chats') and `$HOME`. `pip install --user <package>`, `npm install -g` and whatever a CLI keeps in its default place under `$HOME` (its config, keystore or payment journal, with the permissions it set) are still there next run, so install and initialise once and reuse. `/tmp` and everything else are emptied between runs: never move a tool's home, keys or state there. Keep private files (mode 0600) under `$HOME`; the workspace is saved only where it is group-readable.",
@@ -1153,8 +1134,10 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
   }
   // Reads of one reply run together (parallel-tools.ts); the model is told, so it batches them.
   const parallelLine = options.chatOnly ? undefined
-    : parallelToolsPrompt(new Set<string>([...enabledTools, ...dynamicDefinitions.map((tool) => tool.name)]));
+    : parallelToolsPrompt(new Set<string>(wireTools.map((tool) => tool.name)));
   if (parallelLine) systemPromptParts.push(parallelLine);
+  const moreTools = surface && deferredToolsPrompt(surface);
+  if (moreTools) systemPromptParts.push(moreTools);
   systemPromptParts.push("End by calling complete_session with a concise final message.");
   if (options.subagent) {
     systemPromptParts.push(
@@ -1306,7 +1289,8 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     const filing = handoff || options.chatOnly ? undefined
       : await options.wrapUpRequest?.(completionSignals(messages, task, turn, pendingFinalMessage));
     persistence.wrapUp = { reason, turn, kind, ...(filing ? { filing: [...filing.tools] } : {}) };
-    const message = { role: "user", content: handoff ? handoffPrompt(reason) : wrapUpPrompt(reason, filing) } as LlmMessage;
+    const message = { role: "user", content: handoff ? handoffPrompt(reason)
+      : wrapUpPrompt(reason, filing) + (surface && filing ? wrapUpDefinitions(surface, filing.tools, messages) : "") } as LlmMessage;
     messages.push(message);
     await onMessage(message);
     await checkpoint(turn);
@@ -1382,7 +1366,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
         contextState.note = line ? `${financialNote}${line}]` : undefined;
       }
       response = restored?.response ?? await completeWithContext(session, messages, {
-          provider: provider instanceof MockLlmProvider ? { complete: (input) => completeMockLlmCall(session, provider, input, turn + 1) } : provider, tools: wireToolDefinitions(enabledTools, dynamicDefinitions), state: contextState,
+          provider: provider instanceof MockLlmProvider ? { complete: (input) => completeMockLlmCall(session, provider, input, turn + 1) } : provider, tools: wireTools, state: contextState,
           contextWindowTokens: limits.contextWindow, maxOutputTokens: limits.outputTokens, prices: options.prices,
           hosted: options.hosted, signal: options.signal, operationId: `${options.runId ?? session.sessionId}:llm:${turn}`,
           ...(options.onTurnTextDelta && !finalAnswerHeld ? { onTextDelta: (delta: string) => options.onTurnTextDelta!(delta, { turn }) } : {}),
@@ -1551,12 +1535,18 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
       const summary = withReflection(await completeSession(session, pendingFinalMessage));
       return { outcome: "completed", summary, turns: turn + 1 };
     }
+    // What runs: use_tool unwrapped into the call it stands for (deferred-tools.ts).
+    // Every check below sees the real tool's name. In a wrap-up's last turn a
+    // filing tool runs without a load first: its definition came with the wrap-up.
+    const calls = surface
+      ? unwrapCalls(surface, response.toolCalls, messages, { load: !(persistence.wrapUp && turn >= persistence.wrapUp.turn) })
+      : response.toolCalls;
     // Launch every spawn_subagent in this reply immediately (bounded
     // concurrency): one assistant turn is the parallelism unit, with a
     // barrier at the turn boundary — background spawns skip the barrier.
     const spawnedThisTurn = new Map<string, Promise<ToolResult>>();
     if (options.subagent) {
-      for (const call of response.toolCalls) {
+      for (const call of calls) {
         if (call.name !== "spawn_subagent") {
           continue;
         }
@@ -1595,6 +1585,8 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     /** Runs one call on whichever surface owns it. The refusals before it stay in the loop. */
     const invoke = (call: LlmToolCall, args: Record<string, unknown>, parallel?: ParallelSlot): Promise<ToolResult> => {
       const meta: ToolCallContext = { toolCallId: call.id, ...(parallel ? { parallel } : {}) };
+      if (surface && call.name === LOAD_TOOLS) return Promise.resolve(loadTools(surface, args));
+      if (surface && call.name === USE_TOOL) return Promise.resolve(useToolError(surface, args));
       if (TOOL_NAMES.includes(call.name as ToolName))
         return toolExecutor(call.name as ToolName, args, { session, onProgress: options.onProgress, signal: options.signal, ...meta });
       if (declaredToolNames.has(call.name)) return options.declaredTools!.execute(call.name, args, undefined, meta);
@@ -1608,11 +1600,11 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
     let groupEnd = -1;
     const startGroup = (from: number): number => {
       let end = from;
-      while (end < response.toolCalls.length && response.toolCalls[end].invalidArguments === undefined
-        && parallelSafe(response.toolCalls[end].name, response.toolCalls[end].arguments)) end += 1;
+      while (end < calls.length && calls[end].invalidArguments === undefined
+        && parallelSafe(calls[end].name, calls[end].arguments)) end += 1;
       // The refusals the loop would give, judged the same way, so nothing it refuses is run.
       const asked = new Map<string, number>();
-      const runnable = response.toolCalls.slice(from, end).filter(call => {
+      const runnable = calls.slice(from, end).filter(call => {
         if (completedTools[call.id] || (persistence.wrapUp && turn >= persistence.wrapUp.turn)) return false;
         if (options.actionPolicy && checkAction(options.actionPolicy, policyState, call.name, call.arguments)) return false;
         if (TOOL_NAMES.includes(call.name as ToolName) || declaredToolNames.has(call.name)) return true;
@@ -1630,7 +1622,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
       });
       return end - 1;
     };
-    for (const [callIndex, call] of response.toolCalls.entries()) {
+    for (const [callIndex, call] of calls.entries()) {
       options.signal?.throwIfAborted();
       if (callIndex > groupEnd) groupEnd = startGroup(callIndex);
       options.onProgress?.({
@@ -1693,7 +1685,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
               }
             };
           }
-        } else if (TOOL_NAMES.includes(call.name as ToolName) || declaredToolNames.has(call.name) || !options.dynamicTools) {
+        } else if (TOOL_NAMES.includes(call.name as ToolName) || declaredToolNames.has(call.name) || !options.dynamicTools || call.name === LOAD_TOOLS || call.name === USE_TOOL) {
           result = await (started.get(call.id) ?? invoke(call, callArguments));
         } else {
           // The same search, tree read or inspection a third time is refused unasked (w107 phase 0).
@@ -1751,7 +1743,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
       }
     }
     // Finish the entire tool batch before injecting messages or completing.
-    const completionCall = response.toolCalls.find(call => call.name === "complete_session");
+    const completionCall = calls.find(call => call.name === "complete_session");
     // Failures change strategy; only a long streak with nothing working ends the run, and then it delivers.
     if (!restored) recordTurn(persistence, batchResults);
     if (!completionCall && !persistence.wrapUp && !holding()) {

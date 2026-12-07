@@ -1139,19 +1139,23 @@ describe("agent loop transcript", () => {
   it("tells hosted agents to pay for a capability before asking the owner for credentials, and how to name files they produced", async () => {
     const root = await tempRoot();
     const session = await createSession({ workspaceRoot: root, budgetCents: 50, approvalMode: "auto" });
-    let systemPrompt = "";
+    let systemPrompt = "", loaded = "", calls = 0;
     const capture: LlmProvider = {
       async complete(messages): Promise<LlmResponse> {
         systemPrompt = messages.find((message) => message.role === "system")?.content ?? "";
-        return { content: "done", toolCalls: [] };
+        loaded = messages.filter((message) => message.role === "tool").map((message) => message.content).join("\n");
+        // Hosted, request_secret loads on request and its rules come with it (SRI-243).
+        return calls++ === 0 && systemPrompt.includes("request_secret (")
+          ? { content: "", toolCalls: [{ id: "load", name: "load_tools", arguments: { names: ["request_secret"] } }] }
+          : { content: "done", toolCalls: [] };
       }
     };
     await runAgentTask(session, "email the summary", { provider: capture, hosted: true, knowledge: false,
       dynamicTools: { definitions: [], execute: async () => ({ ok: true, data: {} }) } });
     // A paid email/SMS/phone service the agent can pay for beats stopping to
     // ask the owner for a personal token they must go and create.
-    expect(systemPrompt).toContain("Buy the capability before asking for the owner's credentials");
-    expect(systemPrompt).toContain("Ask for a secret only when the work genuinely needs the owner's own account or identity");
+    expect(loaded).toContain("Buy the capability before asking for the owner's credentials");
+    expect(loaded).toContain("Ask for a secret only when the work genuinely needs the owner's own account or identity");
     // What it delivers goes in artifacts/, and every file is named by its real path, which the owner's Workspace opens.
     expect(systemPrompt).toContain("what you deliver goes in the artifacts/ directory");
     expect(systemPrompt).toContain("name each by its real path from the session directory");
@@ -1164,9 +1168,11 @@ describe("agent loop transcript", () => {
     expect(systemPrompt).toContain("uploads/ is the owner's directory and nothing you write there is delivered");
 
     const local = await createSession({ workspaceRoot: root, budgetCents: 50, approvalMode: "auto" });
+    calls = 0;
     await runAgentTask(local, "email the summary", { provider: capture, knowledge: false,
       dynamicTools: { definitions: [], execute: async () => ({ ok: true, data: {} }) } });
-    expect(systemPrompt).not.toContain("Buy the capability before asking for the owner's credentials");
+    expect(systemPrompt).not.toContain("request_secret");
+    expect(loaded).not.toContain("Buy the capability before asking for the owner's credentials");
     expect(systemPrompt).not.toContain("Files the owner sends you");
   });
 

@@ -116,4 +116,27 @@ describe("a scheduled run with the standing rule (SRI-166)", () => {
     expect(hosted).not.toHaveBeenCalled();
     expect(events.filter((e) => e.type === "run.finished").at(-1)?.payload.outcome).toBe("completed");
   });
+
+  // SRI-243: vault_request is loaded on request and called through use_tool; the rule sees the real call.
+  it("holds a call made through use_tool to the rule, as if the tool were offered directly", async () => {
+    const events: Event[] = []; let turn = 0;
+    const hosted = vi.fn(async () => ({ ok: true, data: {} }));
+    const vault = { url: "https://api.linkedin.com/v2/ugcPosts", method: "POST", body: "{}" };
+    const replies = [
+      { content: "", toolCalls: [{ id: "load", name: "load_tools", arguments: { names: ["vault_request"] } }] },
+      { content: "", toolCalls: [{ id: "vr", name: "use_tool", arguments: { name: "vault_request", arguments: vault } }] },
+      { content: "", toolCalls: [{ id: "end", name: "complete_session", arguments: { final_message: "Not posted: the owner's rule." } }] }
+    ];
+    const provider = { complete: vi.fn(async () => replies[turn++]) };
+    const command: Command = { protocolVersion: 1, id: "command-1", runId: "run-1", seq: 1, emittedAt: "2026-11-22T05:37:38Z", type: "run.start",
+      payload: { session: { kind: "create", sessionId: "session-1" }, prompt: "Draft the post; do not publish it.",
+        modelPolicy: {}, budget: { limit: "1000000" }, approvalMode: "auto", actionPolicy: policy } };
+    const worker = new MachineWorker({ agentHome: await root(), provider: () => provider, hostedTools: () => hosted, output: (line) => { events.push(JSON.parse(line)); } });
+    await worker.initialize(); await worker.handleLine(JSON.stringify(command)); await worker.drain();
+    const finished = events.filter((e) => e.type === "tool.finished" && e.payload.toolName === "vault_request");
+    expect(finished).toHaveLength(1);
+    expect(String(finished[0].payload.error)).toContain("Refused by the owner's standing rule");
+    expect(hosted).not.toHaveBeenCalled();
+    expect(events.filter((e) => e.type === "run.finished").at(-1)?.payload.outcome).toBe("completed");
+  });
 });
