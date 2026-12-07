@@ -393,6 +393,72 @@ describe("OpenRouter provider", () => {
     });
   });
 
+  /**
+   * Claude caches only where asked (SRI-247): the CLI sent no cache_control,
+   * so every call through OpenRouter paid full input price. Other labs cache
+   * by themselves and get the body as it was.
+   */
+  describe("prompt caching", () => {
+    const send = async (model: string, system: { content: string; cachePoints?: number[] }) => {
+      let body: Record<string, any> = {};
+      const provider = new OpenRouterProvider({
+        apiKey: "sk-test",
+        fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+          body = JSON.parse(String(init?.body));
+          return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+        }) as typeof fetch
+      });
+      await provider.complete({
+        model,
+        messages: [
+          { role: "system", ...system },
+          { role: "user", content: "Summarize the open issues in this repository." },
+          { role: "assistant", content: "", toolCalls: [{ id: "c1", name: "run_shell", arguments: { command: "ls" } }] },
+          { role: "tool", toolCallId: "c1", content: "README.md" }
+        ],
+        tools: [{ name: "run_shell", description: "Run a command.", parameters: { type: "object" } }]
+      });
+      return body;
+    };
+    const fixed = "You are OpenCrowd, a local agent. ".repeat(20);
+
+    it("asks for a Claude model's conversation and system prompt to be cached", async () => {
+      const body = await send("anthropic/claude-haiku-5.5", { content: fixed });
+      expect(body.cache_control).toEqual({ type: "ephemeral" });
+      expect(body.messages[0]).toEqual({ role: "system", content: [{ type: "text", text: fixed, cache_control: { type: "ephemeral" } }] });
+      // The rest of the conversation is sent as it always was.
+      expect(body.messages.slice(1)).toEqual([
+        { role: "user", content: "Summarize the open issues in this repository." },
+        { role: "assistant", tool_calls: [{ id: "c1", type: "function", function: { name: "run_shell", arguments: "{\"command\":\"ls\"}" } }] },
+        { role: "tool", tool_call_id: "c1", content: "README.md" }
+      ]);
+      expect(body.tools).toHaveLength(1);
+      expect(body.usage).toEqual({ include: true });
+    });
+
+    it("puts a Claude cache point at each of the system message's marks, and ignores marks outside the text", async () => {
+      const own = "\n\nMission: keep the changelog tidy.";
+      const marked = await send("anthropic/claude-sonnet-5.5", { content: fixed + own, cachePoints: [fixed.length, (fixed + own).length] });
+      expect(marked.messages[0].content).toEqual([
+        { type: "text", text: fixed, cache_control: { type: "ephemeral" } },
+        { type: "text", text: own, cache_control: { type: "ephemeral" } }
+      ]);
+      expect(JSON.stringify(marked)).not.toContain("cachePoints");
+      const stray = await send("anthropic/claude-sonnet-5.5", { content: "abc", cachePoints: [2, 2, 1, 9] });
+      expect(stray.messages[0].content).toEqual([
+        { type: "text", text: "ab", cache_control: { type: "ephemeral" } }, { type: "text", text: "c" }]);
+    });
+
+    it("sends any other model the body unchanged", async () => {
+      for (const model of ["openai/gpt-5.6-luna", "z-ai/glm-5.3-flash", "google/gemini-3-flash"]) {
+        const body = await send(model, { content: fixed, cachePoints: [fixed.length] });
+        expect(body).not.toHaveProperty("cache_control");
+        expect(body.messages[0]).toEqual({ role: "system", content: fixed });
+        expect(JSON.stringify(body)).not.toContain("cache");
+      }
+    });
+  });
+
   it("never falls back to another provider on failure", async () => {
     const provider = new OpenRouterProvider({
       apiKey: "sk-test",
