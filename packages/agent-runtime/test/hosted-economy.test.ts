@@ -1041,6 +1041,38 @@ describe("hosted economy: moving funds between the agent's networks", () => {
     expect(requests).toHaveLength(2);
   });
 
+  // Run d775a96e (2026-12-06, w162) was refused the same way 57 times, trying
+  // 27 amounts and three directions, until the run ended.
+  it("stops moving after three refusals in a run and says so, instead of trying other amounts", async () => {
+    const { fetcher } = fakeFetch();
+    const replies: unknown[] = [
+      { ok: false, code: "relay_unavailable", error: "Could not reach the transfer provider. Retry shortly." },
+      { ok: false, code: "insufficient_funds", error: "The amount exceeds the available USDC on Base: 0.011914 USDC can move from Base now" },
+      { ok: false, code: "quote_unavailable", error: "Relay could not quote this transfer: Amount must be greater than 0.0278 USDC" },
+      { ok: false, code: "insufficient_funds", error: "The amount exceeds the available USDC on Base: 0.011914 USDC can move from Base now" },
+    ];
+    const { socketPath, requests } = await bridge(() => replies.shift() ?? { ok: true, data: { quote: {}, approval: {} } });
+    const { gateway } = await economy(fetcher, socketPath);
+    const move = (amount_usd: number, quote_only = true) => gateway.execute("bridge_usdc", { from: "base", to: "solana", amount_usd, quote_only }, `2:call-${amount_usd}`);
+    // An unreachable relay is not a refusal: it does not count.
+    expect(await move(0.4)).toMatchObject({ ok: false, error: expect.stringContaining("(relay_unavailable)") });
+    expect(await move(0.4)).toMatchObject({ ok: false, error: expect.stringContaining("(insufficient_funds)") });
+    expect((await move(0.001)).error).not.toContain("will not ask again");
+    const third = await move(0.01, false);
+    expect(third).toMatchObject({ ok: false, error: expect.stringContaining("(insufficient_funds)") });
+    expect(third.error).toContain("will not ask again");
+    // Every later move, either way and any size, is refused here without asking control.
+    const asked = requests.length;
+    for (const [amount, quote] of [[0.2, true], [2, false]] as const) {
+      const again = await move(amount, quote);
+      expect(again).toMatchObject({ ok: false, error: expect.stringContaining("refused 3 times in this run") });
+      expect(again.error).toContain("0.011914 USDC can move from Base now");
+    }
+    expect(requests).toHaveLength(asked);
+    // Checking a move already made still works.
+    expect((await gateway.execute("bridge_usdc", { transfer_id: "t-1" }, "2:call-status")).error ?? "").not.toContain("refused 3 times");
+  });
+
   it("explains a funding_required purchase with the wallet split and the move that would pay it", async () => {
     const { fetcher } = fakeFetch({ header: offer(SOLANA_NETWORK, "5000") });
     const { socketPath } = await bridge((name) => name === "economy.pay"
