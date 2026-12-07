@@ -40,7 +40,7 @@ describe("chat-only runs", () => {
     expect(result.summary.final_message).toBe("This agent is on a chat-only model, so I can't run commands.");
     expect(toolExecutor).not.toHaveBeenCalled();
     expect(seen).toHaveLength(1);
-    expect(seen[0][0]).toEqual({ role: "system", content: CHAT_ONLY_SYSTEM_PROMPT });
+    expect(seen[0][0]).toMatchObject({ role: "system", content: CHAT_ONLY_SYSTEM_PROMPT });
     expect(seen[0][0].content).not.toMatch(TOOL_WORDS);
     expect(seen[0][0].content).toMatch(/chat-only model/);
     // Its last rule is the one venice-uncensored-role-play broke: a "first 12 characters" of a hash it could not compute.

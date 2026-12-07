@@ -10,6 +10,8 @@ import { X402ProxyProvider } from "../src/x402-proxy.js";
 import { normalizeUsage } from "../src/providers.js";
 import { compactContext, completeWithContext, droppedLine, type ContextState } from "../src/context.js";
 import { runAgentTaskDetailed, type LlmMessage, type LoopCheckpoint } from "../src/index.js";
+import { createHostedProvider } from "../src/hosted-provider.js";
+import { createServer } from "node:http";
 
 /**
  * A long chat's whole cost is its prefix, resent every turn. These cover the
@@ -93,6 +95,54 @@ it("starts the next run with the previous run's messages exactly as they were se
   // byte for byte, its note included, so the seller's cache still holds it.
   expect(JSON.stringify(calls[firstRun].slice(0, calls[0].length))).toBe(JSON.stringify(calls[0]));
   expect(calls[firstRun].at(-1)!.content).toMatch(/^\[Automatic note from CrowdCode[^\]]*\]\n\nSecond request\.$/);
+});
+
+/**
+ * A session's first call is the dearest of all unless the start of its prompt
+ * is already cached: by the last session of the same agent, or by any agent
+ * at all for the fixed text (SRI-242). The run marks where those parts end,
+ * and the marks reach the gateway in the request it sends.
+ */
+it("sends the system message most-shared first, with a cache point after the fixed text and at its end", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cache-points-")); roots.push(dir);
+  const socketPath = join(dir, "bridge.sock");
+  const sent: { messages: LlmMessage[] }[] = [];
+  const server = createServer(async (req, res) => {
+    const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    if (req.url !== "/model") { res.end(JSON.stringify({ ok: false, error: "no tools here" })); return; }
+    sent.push(JSON.parse(Buffer.concat(chunks).toString()));
+    res.end(JSON.stringify({ status: "complete", response: { content: "", toolCalls: [{ id: "done", name: "complete_session", arguments: { final_message: "Done" } }] } }));
+  });
+  await new Promise<void>(resolve => server.listen(socketPath, resolve));
+  const run = async (index: string, instructions: string[]) => {
+    const id = randomUUID();
+    await runAgentTaskDetailed(await session(), "Find three suppliers of recycled packaging in Lisbon.", {
+      hosted: true, runId: id, capabilityIndex: index, instructions,
+      dynamicTools: { definitions: [{ name: "call_paid_service", description: "test", parameters: {} }],
+        execute: async () => ({ ok: true, data: {} }) },
+      provider: createHostedProvider({ socketPath, runId: id, sessionId: randomUUID() }),
+    });
+    return sent.at(-1)!.messages[0];
+  };
+  try {
+    const first = await run("Service knowledge (tree 2026-12-06): search $0.01", ["Mission: sell packaging reports."]);
+    const second = await run("Service knowledge (tree 2026-12-07): search $0.02", ["Mission: answer tax questions.", "Rules: be brief."]);
+    for (const system of [first, second]) {
+      expect(system.role).toBe("system");
+      const [fixed, end] = system.cachePoints!;
+      expect(end).toBe(system.content.length);
+      // The tree and the org's instructions come after the fixed text, in that order.
+      const own = system.content.slice(fixed);
+      expect(system.content.slice(0, fixed)).not.toContain("Service knowledge");
+      expect(own.indexOf("Service knowledge")).toBeGreaterThan(-1);
+      expect(own.indexOf("Mission:")).toBeGreaterThan(own.indexOf("Service knowledge"));
+    }
+    // Two agents with different trees and instructions share every byte up to the first point.
+    expect(second.cachePoints![0]).toBe(first.cachePoints![0]);
+    expect(second.content.slice(0, second.cachePoints![0])).toBe(first.content.slice(0, first.cachePoints![0]));
+  } finally {
+    server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 it("replays a 0.16.0 checkpoint's standalone snapshot exactly as it was sent", async () => {
