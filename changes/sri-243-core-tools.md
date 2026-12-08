@@ -18,4 +18,8 @@
     the real tool. A `use_tool` call to a tool not loaded yet is not run; its
     definition comes back instead. A wrap-up that lets the run file a request
     carries that tool's definition, since its last turn has no room to load it.
+  - The hosted prompt now says free first up front: a fact the public web gives
+    away comes from a free API with one curl before any paid search. With the
+    paid-service tools four of ten on every call, the release gate's free
+    weather task bought a forecast twice without it.
   - Local runs are unchanged.
