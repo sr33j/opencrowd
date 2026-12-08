@@ -7,6 +7,7 @@ import { createSession, loadSession } from "@opencrowd/core";
 import type { Command, Event } from "@opencrowd/protocol";
 import { HostedAgentCashAdapter, createHostedEconomy, hostedDynamicTools, parsePaymentRequired, planFundingMove } from "../src/hosted-economy.js";
 import { createHostedProvider, readHostedFinancialState } from "../src/hosted-provider.js";
+import { CORE_TOOL_NAMES, hostedBuiltinDefinitions, hostedToolSurface } from "../src/deferred-tools.js";
 import { HOSTED_DECLARED_TOOL_BUDGET, MODEL_MAX_TOOLS } from "@opencrowd/protocol";
 import { unresolvedHoldsNote, withHoldsNote } from "../src/unresolved-holds.js";
 import { BASE_USDC, collectTiming, jobHandle, listPurchases, MONAD_USDC, OWNER_RULES_CAP_CENTS, SOLANA_NETWORK, SOLANA_USDC, TEMPO_USDC } from "@opencrowd/economy";
@@ -765,12 +766,14 @@ describe("hosted economy: the tools one model request carries", () => {
   // chief of staff's run.start declares HOSTED_DECLARED_TOOL_BUDGET of its own.
   // A new runtime tool has to replace one (SRI-113: submit_harness_feedback
   // came in as crowdcode_status folded into set_crowdcode_enabled).
-  it("sends the runtime's tools and a full set of declared tools within the gateway's limit", async () => {
+  // SRI-243: every call offers the core tools and the two that load the rest,
+  // whatever control declares: the array is one stable prefix for every role.
+  it("sends the same core tools whatever is declared, within the gateway's limit, and loads the rest", async () => {
     const home = await root(), socketPath = join(home, "bridge.sock");
-    let sent: { name: string }[] = [];
+    const sent: { name: string }[][] = [];
     const server = createServer(async (req, res) => {
       const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(Buffer.from(chunk));
-      sent = JSON.parse(Buffer.concat(chunks).toString()).tools;
+      sent.push(JSON.parse(Buffer.concat(chunks).toString()).tools);
       res.end(JSON.stringify({ status: "complete", response: { content: "ok", toolCalls: [] } }));
     });
     await new Promise<void>((resolve) => server.listen(socketPath, resolve));
@@ -778,18 +781,23 @@ describe("hosted economy: the tools one model request carries", () => {
     const { fetcher } = fakeFetch();
     const { gateway } = await economy(fetcher, socketPath);
     const declared = Array.from({ length: HOSTED_DECLARED_TOOL_BUDGET }, (_, i) => ({ name: `org_tool_${i}`, description: "x", parameters: { type: "object" } }));
-    // The most a request carries: a host that serves sites offers publish_site too.
+    // The most a run has: a host that serves sites offers publish_site too.
     process.env.OPENCROWD_SITES = "1";
     try {
-      await createHostedProvider({ socketPath, runId: "run-1", sessionId: "session-1", extraTools: [...hostedDynamicTools(gateway).definitions, ...declared] })
-        .complete([{ role: "user", content: "hello" }], { operationId: "run-1:llm:0" });
+      for (const extra of [[], declared]) {
+        const all = [...hostedDynamicTools(gateway).definitions, ...extra];
+        await createHostedProvider({ socketPath, runId: "run-1", sessionId: "session-1", extraTools: all })
+          .complete([{ role: "user", content: "hello" }], { operationId: "run-1:llm:0" });
+        const deferred = hostedToolSurface([...hostedBuiltinDefinitions(), ...all]).deferred;
+        for (const name of ["submit_harness_feedback", "set_crowdcode_enabled", "publish_site", "deploy_service", ...extra.map((tool) => tool.name)])
+          expect(deferred.has(name), name).toBe(true);
+      }
     } finally { delete process.env.OPENCROWD_SITES; }
-    const names = sent.map((tool) => tool.name);
-    expect(names).toContain("submit_harness_feedback");
-    expect(names).toContain("set_crowdcode_enabled");
+    expect(sent[1]).toEqual(sent[0]);
+    const names = sent[0].map((tool) => tool.name);
+    expect([...names].sort()).toEqual([...CORE_TOOL_NAMES, "load_tools", "use_tool"].sort());
     expect(names).not.toContain("crowdcode_status");
-    expect(new Set(names).size).toBe(names.length);
-    expect(names).toHaveLength(MODEL_MAX_TOOLS);
+    expect(names.length).toBeLessThanOrEqual(MODEL_MAX_TOOLS);
   });
 });
 

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
 import { createSession, hostOffers, RunBudgetReached } from "@opencrowd/core";
 import { createHostedProvider } from "../src/hosted-provider.js";
+import { hostedBuiltinDefinitions, hostedToolSurface } from "../src/deferred-tools.js";
 import { runAgentTaskDetailed } from "../src/index.js";
 
 const roots: string[] = [];
@@ -63,7 +64,10 @@ it("offers publish_site only when the host serves sites", async () => {
     await createHostedProvider({ socketPath: fake.socketPath, runId: "run-1", sessionId: "s" }).complete([{ role: "user", content: "hi" }], { operationId: "run-1:llm:0" });
     process.env.OPENCROWD_SITES = "1";
     await createHostedProvider({ socketPath: fake.socketPath, runId: "run-1", sessionId: "s" }).complete([{ role: "user", content: "hi" }], { operationId: "run-1:llm:1" });
-    expect(fake.offered[0]).not.toContain("publish_site");
-    expect(fake.offered[1]).toContain("publish_site");
+    // Neither call offers it directly (it loads on request, SRI-243); only a host that serves sites can load it.
+    expect(fake.offered[0]).toEqual(fake.offered[1]);
+    expect(hostedToolSurface(hostedBuiltinDefinitions()).deferred.has("publish_site")).toBe(true);
+    delete process.env.OPENCROWD_SITES;
+    expect(hostedToolSurface(hostedBuiltinDefinitions()).deferred.has("publish_site")).toBe(false);
   } finally { await fake.close(); }
 });
