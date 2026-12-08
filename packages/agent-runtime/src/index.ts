@@ -1139,8 +1139,9 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
   const parallelLine = options.chatOnly ? undefined
     : parallelToolsPrompt(new Set<string>(wireTools.map((tool) => tool.name)));
   if (parallelLine) systemPromptParts.push(parallelLine);
+  // What loads on request names control's tools too, so it differs by role:
+  // it goes with the agent's own sections, not the fixed text (SRI-242).
   const moreTools = surface && deferredToolsPrompt(surface);
-  if (moreTools) systemPromptParts.push(moreTools);
   systemPromptParts.push("End by calling complete_session with a concise final message.");
   if (options.subagent) {
     systemPromptParts.push(
@@ -1160,6 +1161,7 @@ async function runAgentTaskLoop(session: SessionState, task: string, options: Ag
       // org's instructions.
       : systemMessage(systemPromptParts.join(" "), [
         ...(options.dynamicTools ? [capabilityIndex ?? DEFAULT_CAPABILITY_INDEX, ...options.promptSections ?? []] : []),
+        ...(moreTools ? [moreTools] : []),
         ...options.instructions ?? []]),
     ...(options.history ?? []),
     { role: "user", content: task }

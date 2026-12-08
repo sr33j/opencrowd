@@ -69,7 +69,8 @@ describe("run.start tools and instructions (C2)", () => {
     await run({ tools: [], instructions: [] });
     expect(seen[0].tools).toEqual([]);
     expect(seen[1]).toEqual(seen[0]);
-    expect(seen[0].system).not.toContain("\n\n");
+    // No section of control's: past the fixed text, only what loads on request (SRI-243).
+    expect(seen[0].system.split("\n\n").slice(1).map(section => section.slice(0, 11))).toEqual(["More tools:"]);
     expect(hosted).not.toHaveBeenCalled();
   });
 
