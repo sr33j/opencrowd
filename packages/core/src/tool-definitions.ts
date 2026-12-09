@@ -184,9 +184,10 @@ function toolParameters(name: ToolName): JsonSchema {
       }, ["final_message"]);
     case "deploy_service":
       return objectSchema({
-        slug: stringSchema("URL-safe identifier, lowercase letters, digits and dashes, 3-40 characters. Stable across redeploys."),
-        name: stringSchema("Human-readable service name shown to buyers."),
-        description: stringSchema("What the service does and returns; used by buyers and discovery search. One or two sentences."),
+        slug: stringSchema("URL-safe identifier, lowercase letters, digits and dashes, 3-40 characters. It is the service's address (/s/<slug>), which x402 directories rank beside the name and description: use the words buyers search for, the same words as the name (token-price, not my-svc). Stable across redeploys, so choose it once."),
+        name: stringSchema("The listing title buyers see and search: what the service is, in their words, at most 32 plain ASCII characters (\"Token Price API\", not a brand). A longer name is cut at a word in the listing."),
+        description: stringSchema("First sentence: what the buyer gets back, in the words they search for and the same terms as the name and slug; then what it needs or covers. One or two sentences. It leads every route's listing."),
+        tags: { type: "array", description: "Up to 5 discovery tags, each at most 32 plain ASCII characters: the product and what a buyer wants it for, for example [\"token price\", \"crypto\", \"market data\"]. x402 directories list the service under them.", items: stringSchema("Tag.") },
         price_usd: stringSchema("Fixed price per paid call in USD, for example \"0.001\". Minimum 0.0001. Omit when pricing.mode is quote."),
         pricing: { type: "object", description: "Per-request pricing: { mode: \"quote\", min_usd, max_usd }. The default export must then also have a quote method: export default { async quote(request, env) {...}, async fetch(request, env) {...} }. Omit for a fixed price_usd.", additionalProperties: true },
         networks: { type: "array", description: "Networks to sell on: base, solana, tempo. Default: all enabled. Use [\"base\"] when the service pays its costs on Base.", items: stringSchema("Network key.") },
@@ -197,13 +198,13 @@ function toolParameters(name: ToolName): JsonSchema {
         entry: stringSchema("Artifact path of the entry module saved with save_file, for example service/index.js."),
         routes: {
           type: "array",
-          description: "Paid routes the service serves. Each route is discoverable; give an accurate input schema and output example.",
+          description: "Paid routes the service serves. Directories list each route on its own: give every input property an example and every route an output example, which buyers see as its sample request and response.",
           items: objectSchema({
             method: stringSchema("HTTP method: GET or POST."),
-            path: stringSchema("Route path starting with /, for example /price/:symbol. Use :param for path parameters."),
-            description: stringSchema("What this route returns."),
-            input_schema: { type: "object", description: "JSON Schema of query parameters (GET) or JSON body (POST). Use properties and required.", additionalProperties: true },
-            output_example: { type: "object", description: "Example JSON response.", additionalProperties: true }
+            path: stringSchema("Route path starting with /, named for what it returns, for example /price/:symbol rather than /. Use :param for path parameters."),
+            description: stringSchema("What this route returns, in one sentence. Its listing shows it after the service description."),
+            input_schema: { type: "object", description: "JSON Schema of query parameters (GET) or JSON body (POST). Use properties and required, and give each property an example: the listing's sample request shows only documented values.", additionalProperties: true },
+            output_example: { type: "object", description: "Example JSON response, real in shape and values. The listing shows it and the response schema read from it.", additionalProperties: true }
           }, ["method", "path", "description"])
         },
         secrets: { type: "array", description: "Names of the owner's secrets the service needs as env vars.", items: stringSchema("Secret name.") },
